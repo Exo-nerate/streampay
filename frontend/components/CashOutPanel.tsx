@@ -8,6 +8,8 @@ import {
 } from "@/lib/offramp/quote";
 import type { AnchorRegistryEntry, AnchorCapability } from "@/lib/offramp/types";
 import { loadRegistry } from "@/lib/offramp/registry";
+import { discoverSep1 } from "@/lib/offramp/sep1";
+import { getCapabilities } from "@/lib/offramp/sep24";
 
 export interface CashOutPanelProps {
   streamId: string;
@@ -67,6 +69,7 @@ export default function CashOutPanel({
   const [amount, setAmount] = useState(availableAmount);
   const [anchors, setAnchors] = useState<AnchorRegistryEntry[]>(anchorsProp ?? []);
   const [capabilities, setCapabilities] = useState<Record<string, AnchorCapability>>(capabilitiesProp ?? {});
+  const [discovering, setDiscovering] = useState(false);
   const [quotes, setQuotes] = useState<QuoteResult[]>([]);
   const [selectedAnchor, setSelectedAnchor] = useState<string>("");
   const [status, setStatus] = useState<"idle" | "processing" | "done">("idle");
@@ -76,28 +79,55 @@ export default function CashOutPanel({
   const [error, setError] = useState<string>("");
   const [loadingQuotes, setLoadingQuotes] = useState(false);
 
-  // Load registry anchors if not provided.
+  // Discover anchors and probe capabilities if not injected.
   useEffect(() => {
     if (anchorsProp) {
       // eslint-disable-next-line react-hooks/set-state-in-effect
       setAnchors(anchorsProp);
+      if (capabilitiesProp) {
+        // eslint-disable-next-line react-hooks/set-state-in-effect
+        setCapabilities(capabilitiesProp);
+      }
       return;
     }
-    try {
+    let active = true;
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setDiscovering(true);
+    (async () => {
+      let entries: AnchorRegistryEntry[] = [];
+      try {
+        entries = loadRegistry();
+      } catch {
+        entries = [];
+      }
+      const caps: Record<string, AnchorCapability> = {};
+      for (const entry of entries) {
+        if (!entry.enabled) continue;
+        try {
+          const res = await discoverSep1(entry, { fetchImpl });
+          if (res.state.status === "ok" && res.info?.transferServerSep24) {
+            const cap = await getCapabilities(entry, res.info.transferServerSep24, { fetchImpl });
+            if (cap.status === "ok") {
+              caps[entry.homeDomain] = cap.capability;
+            }
+          }
+        } catch {
+          // ignore per-anchor failures
+        }
+      }
+      if (!active) return;
       // eslint-disable-next-line react-hooks/set-state-in-effect
-      setAnchors(loadRegistry());
-    } catch {
+      setAnchors(entries);
       // eslint-disable-next-line react-hooks/set-state-in-effect
-      setAnchors([]);
-    }
-  }, [anchorsProp]);
+      setCapabilities((prev) => ({ ...caps, ...prev }));
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setDiscovering(false);
+    })();
+    return () => {
+      active = false;
+    };
+  }, [anchorsProp, capabilitiesProp, fetchImpl]);
 
-  useEffect(() => {
-    if (capabilitiesProp) {
-      // eslint-disable-next-line react-hooks/set-state-in-effect
-      setCapabilities(capabilitiesProp);
-    }
-  }, [capabilitiesProp]);
 
   // Fetch quotes whenever inputs change.
   useEffect(() => {
@@ -183,6 +213,11 @@ export default function CashOutPanel({
     <section className="card" aria-labelledby={headingId}>
       <h2 id={headingId}>{t("cashout.title")}</h2>
       <p className="muted">{t("cashout.subtitle")}</p>
+      {discovering && (
+        <p role="status" aria-live="polite" className="muted">
+          {t("cashout.starting")}
+        </p>
+      )}
 
       <div className="row" style={{ marginTop: 12 }}>
         <div style={{ flex: 1 }}>
@@ -267,7 +302,7 @@ export default function CashOutPanel({
         <button
           type="button"
           onClick={() => void handleStart()}
-          disabled={status === "processing" || anchors.length === 0 || !selectedAnchor}
+          disabled={status === "processing" || discovering || anchors.length === 0 || !selectedAnchor}
           aria-describedby={`cashout-start-hint-${streamId}`}
         >
           {status === "processing" ? t("cashout.starting") : t("cashout.start")}
