@@ -19,6 +19,7 @@ import type { StreamView } from "@/lib/stream-types";
 import { useWallet } from "@/lib/wallet-context";
 import { formatAmount } from "@/lib/format";
 import type { AssetMeta } from "@/lib/stellar";
+import CashOutPanel from "@/components/CashOutPanel";
 
 function fmtUnits(value: bigint, meta?: AssetMeta | null): string {
   return meta ? `${formatAmount(value, meta.decimals)} ${meta.code}` : value.toString();
@@ -393,6 +394,18 @@ export default function StreamDetailClient({
             </p>
           )}
         </section>
+      )}
+
+      {isRecipient && isStreaming && (
+        <CashOutPanel
+          streamId={stream.id}
+          availableAmount={displayValue}
+          assetCode={assetMeta?.code}
+          onCashOut={async (anchor, amt) => {
+            setStatus(`Cash-out to ${anchor} for ${amt} submitted.`);
+            await engineRef.current?.refresh();
+          }}
+        />
       )}
 
       {(isSender || (isRecipient && stream.cancelable)) && isStreaming && (

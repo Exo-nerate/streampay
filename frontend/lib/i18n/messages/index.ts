@@ -66,6 +66,8 @@ export interface MessageParams {
   "form.policyDurationHigh": { actual: number; max: number };
   "form.policyRateLow": { rate: string; min: string };
   "form.policyRateHigh": { rate: string; max: string };
+  "cashout.feeWarning": { percent: string; threshold: string };
+  "cashout.error": { reason: string };
 }
 
 export type ParamsOf<K extends MessageKey> = K extends keyof MessageParams
@@ -120,6 +122,8 @@ export const MESSAGE_SAMPLES: { [K in keyof MessageParams]: MessageParams[K] } =
   "form.policyDurationHigh": { actual: 60, max: 300 },
   "form.policyRateLow": { rate: "1", min: "10" },
   "form.policyRateHigh": { rate: "100", max: "10" },
+  "cashout.feeWarning": { percent: "6.00", threshold: "5" },
+  "cashout.error": { reason: "network timeout" },
 };
 
 /** Every key, in catalog order. Used by the snapshot suite and the CI check. */
