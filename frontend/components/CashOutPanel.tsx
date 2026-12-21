@@ -1,23 +1,26 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { useLocale } from "@/lib/i18n/provider";
-
-export interface CashOutAnchor {
-  homeDomain: string;
-  displayName: string;
-  /** Anchor fee percent as a decimal string (e.g. "0.01" for 1%). */
-  feePercent?: string;
-}
+import {
+  compareQuotes,
+  type QuoteResult,
+} from "@/lib/offramp/quote";
+import type { AnchorRegistryEntry, AnchorCapability } from "@/lib/offramp/types";
+import { loadRegistry } from "@/lib/offramp/registry";
 
 export interface CashOutPanelProps {
   streamId: string;
   availableAmount: string;
   assetCode?: string;
-  anchors?: CashOutAnchor[];
+  /** Override registry anchors (otherwise loaded from config). */
+  anchors?: AnchorRegistryEntry[];
+  capabilities?: Record<string, AnchorCapability>;
+  sep38BaseUrls?: Record<string, string>;
   /** Fee percent (decimal) above which a warning is shown. Default 0.05 (5%). */
   feeWarningThreshold?: number;
-  onCashOut?: (anchorHomeDomain: string, amount: string) => Promise<void> | void;
+  fetchImpl?: typeof fetch;
+  onCashOut?: (anchorHomeDomain: string, amount: string) => Promise<string | void> | string | void;
 }
 
 const FEE_WARNING_DEFAULT = 0.05;
@@ -53,22 +56,97 @@ export default function CashOutPanel({
   streamId,
   availableAmount,
   assetCode,
-  anchors = [],
+  anchors: anchorsProp,
+  capabilities: capabilitiesProp,
+  sep38BaseUrls,
   feeWarningThreshold = FEE_WARNING_DEFAULT,
+  fetchImpl,
   onCashOut,
 }: CashOutPanelProps) {
   const { t } = useLocale();
   const [amount, setAmount] = useState(availableAmount);
-  const [selectedAnchor, setSelectedAnchor] = useState<string>(anchors[0]?.homeDomain ?? "");
+  const [anchors, setAnchors] = useState<AnchorRegistryEntry[]>(anchorsProp ?? []);
+  const [capabilities, setCapabilities] = useState<Record<string, AnchorCapability>>(capabilitiesProp ?? {});
+  const [quotes, setQuotes] = useState<QuoteResult[]>([]);
+  const [selectedAnchor, setSelectedAnchor] = useState<string>("");
   const [status, setStatus] = useState<"idle" | "processing" | "done">("idle");
   const [step, setStep] = useState(0);
   const [quoteRef, setQuoteRef] = useState<string>("");
   const [txRef, setTxRef] = useState<string>("");
   const [error, setError] = useState<string>("");
+  const [loadingQuotes, setLoadingQuotes] = useState(false);
 
-  const selected = anchors.find((a) => a.homeDomain === selectedAnchor);
-  const feePercent = toNumber(selected?.feePercent);
-  const showFeeWarning = selected !== undefined && feePercent > feeWarningThreshold;
+  // Load registry anchors if not provided.
+  useEffect(() => {
+    if (anchorsProp) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setAnchors(anchorsProp);
+      return;
+    }
+    try {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setAnchors(loadRegistry());
+    } catch {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setAnchors([]);
+    }
+  }, [anchorsProp]);
+
+  useEffect(() => {
+    if (capabilitiesProp) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setCapabilities(capabilitiesProp);
+    }
+  }, [capabilitiesProp]);
+
+  // Fetch quotes whenever inputs change.
+  useEffect(() => {
+    let active = true;
+    const sellCode = assetCode || "XLM";
+    const sellAmount = amount || availableAmount || "0";
+    if (anchors.length === 0) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setQuotes([]);
+      return;
+    }
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setLoadingQuotes(true);
+    compareQuotes(
+      {
+        sellAsset: { code: sellCode },
+        buyAsset: "USD",
+        sellAmount,
+        sellDecimals: 7,
+        buyDecimals: 2,
+      },
+      anchors,
+      { capabilities, sep38BaseUrls, fetchImpl, timeoutMs: 8000 }
+    )
+      .then((res) => {
+        if (!active) return;
+        setQuotes(res);
+        if (!selectedAnchor && res.length > 0) {
+          setSelectedAnchor(res[0].anchorHomeDomain);
+        }
+      })
+      .catch(() => {
+        if (active) setQuotes([]);
+      })
+      .finally(() => {
+        if (active) setLoadingQuotes(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [amount, availableAmount, assetCode, anchors, capabilities, sep38BaseUrls, fetchImpl]);
+
+  const selectedQuote = quotes.find((q) => q.anchorHomeDomain === selectedAnchor);
+  const selectedAnchorEntry = anchors.find((a) => a.homeDomain === selectedAnchor);
+  const feePercent = toNumber(
+    capabilities[selectedAnchor]?.assets?.find((a) => a.code === (assetCode || "XLM"))?.feePercent ??
+      capabilities[selectedAnchor]?.assets?.[0]?.feePercent
+  );
+  const showFeeWarning = selectedAnchorEntry !== undefined && feePercent > feeWarningThreshold;
 
   const headingId = `cashout-heading-${streamId}`;
 
@@ -79,15 +157,12 @@ export default function CashOutPanel({
     setStep(0);
     try {
       setStep(1); // initiated
-      // KYC handoff happens at the anchor; we only advance the timeline.
-      setStep(2); // kyc -> quoted (quote arrives)
-      const generatedQuote = `quote-${streamId}-${Date.now()}`;
-      setQuoteRef(generatedQuote);
-      if (onCashOut) {
-        await onCashOut(selectedAnchor, amount || availableAmount);
-      }
-      setStep(3); // quoted -> completed
-      setTxRef(`tx-${streamId}-${Date.now()}`);
+      setStep(2); // kyc -> quoted
+      const ref = selectedQuote?.reference;
+      if (ref) setQuoteRef(ref);
+      const result = onCashOut ? await onCashOut(selectedAnchor, amount || availableAmount) : undefined;
+      if (typeof result === "string" && result) setTxRef(result);
+      setStep(3); // completed
       setStatus("done");
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -129,27 +204,42 @@ export default function CashOutPanel({
             id={`cashout-anchor-${streamId}`}
             value={selectedAnchor}
             onChange={(e) => setSelectedAnchor(e.target.value)}
-            disabled={anchors.length === 0}
+            disabled={anchors.length === 0 || loadingQuotes}
           >
             {anchors.length === 0 && (
               <option value="">{t("cashout.noAnchors")}</option>
             )}
-            {anchors.map((a) => (
-              <option key={a.homeDomain} value={a.homeDomain}>
-                {a.displayName}
-                {a.feePercent ? ` — ${t("cashout.feeShareLabel")} ${a.feePercent}` : ""}
-              </option>
-            ))}
+            {quotes.length > 0
+              ? quotes.map((q) => (
+                  <option key={q.anchorHomeDomain} value={q.anchorHomeDomain}>
+                    {anchors.find((a) => a.homeDomain === q.anchorHomeDomain)?.displayName ?? q.anchorHomeDomain}
+                    {" — "}
+                    {q.source === "sep38" ? "SEP-38" : "fee-schedule"}
+                    {q.status !== "ok" ? ` (${q.status})` : ""}
+                  </option>
+                ))
+              : anchors.map((a) => (
+                  <option key={a.homeDomain} value={a.homeDomain}>
+                    {a.displayName}
+                  </option>
+                ))}
           </select>
         </div>
       </div>
 
-      {showFeeWarning && selected && (
+      {showFeeWarning && selectedAnchorEntry && (
         <p className="warn" role="note">
           {t("cashout.feeWarning", {
             percent: (feePercent * 100).toFixed(2),
             threshold: (feeWarningThreshold * 100).toFixed(0),
           })}
+        </p>
+      )}
+
+      {selectedQuote && (
+        <p className="muted" style={{ marginTop: 8 }}>
+          {t("cashout.feeShareLabel")}: {selectedQuote.fees.map((f) => `${f.label} ${f.amount}`).join(", ") || "—"}
+          {selectedQuote.totalReceived ? ` · received ${selectedQuote.totalReceived}` : ""}
         </p>
       )}
 
