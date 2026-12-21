@@ -13,7 +13,7 @@ describe("registry", () => {
     assert.equal(entries.length, 1);
   });
   it("throws on invalid entry", () => {
-    assert.throws(() => loadRegistry([{ homeDomain: 5 } as any]));
+    assert.throws(() => loadRegistry([{ homeDomain: 5 }]));
   });
   it("validateRegistryEntry reports errors", () => {
     assert.ok(validateRegistryEntry({}).length > 0);
@@ -46,7 +46,7 @@ CURRENCIES = ["USDC", "EURC"]
     const fetchImpl = async () => new Response(toml, { status: 200 });
     const res = await discoverSep1(
       { homeDomain: "anchor.example", displayName: "A", network: "testnet", enabled: true },
-      { fetchImpl: fetchImpl as any }
+      { fetchImpl: fetchImpl as typeof fetch }
     );
     assert.equal(res.state.status, "ok");
     assert.equal(res.info?.transferServerSep24, "https://anchor.example/sep24");
@@ -59,7 +59,7 @@ CURRENCIES = ["USDC", "EURC"]
     const fetchImpl = async () => new Response(toml, { status: 200 });
     const res = await discoverSep1(
       { homeDomain: "anchor.example", displayName: "A", network: "testnet", enabled: true },
-      { fetchImpl: fetchImpl as any }
+      { fetchImpl: fetchImpl as typeof fetch }
     );
     assert.equal(res.state.status, "missing_sep24");
   });
@@ -67,7 +67,7 @@ CURRENCIES = ["USDC", "EURC"]
     const fetchImpl = async () => new Response("not = = toml", { status: 200 });
     const res = await discoverSep1(
       { homeDomain: "anchor.example", displayName: "A", network: "testnet", enabled: true },
-      { fetchImpl: fetchImpl as any }
+      { fetchImpl: fetchImpl as typeof fetch }
     );
     assert.equal(res.state.status, "malformed_toml");
   });
@@ -76,7 +76,7 @@ CURRENCIES = ["USDC", "EURC"]
     const fetchImpl = async () => new Response(toml, { status: 200 });
     const res = await discoverSep1(
       { homeDomain: "anchor.example", displayName: "A", network: "testnet", enabled: true },
-      { fetchImpl: fetchImpl as any }
+      { fetchImpl: fetchImpl as typeof fetch }
     );
     assert.equal(res.state.status, "invalid_url");
   });
@@ -84,7 +84,7 @@ CURRENCIES = ["USDC", "EURC"]
     const fetchImpl = async () => new Response("", { status: 200 });
     const res = await discoverSep1(
       { homeDomain: "127.0.0.1", displayName: "A", network: "testnet", enabled: true },
-      { fetchImpl: fetchImpl as any }
+      { fetchImpl: fetchImpl as typeof fetch }
     );
     // initial url ssrf check
     assert.equal(res.state.status, "ssrf_blocked");
@@ -94,7 +94,7 @@ CURRENCIES = ["USDC", "EURC"]
     const fetchImpl = async () => new Response(big, { status: 200 });
     const res = await discoverSep1(
       { homeDomain: "anchor.example", displayName: "A", network: "testnet", enabled: true },
-      { fetchImpl: fetchImpl as any, maxBytes: 100 }
+      { fetchImpl: fetchImpl as typeof fetch, maxBytes: 100 }
     );
     assert.equal(res.state.status, "oversized");
   });
@@ -103,7 +103,7 @@ CURRENCIES = ["USDC", "EURC"]
     const fetchImpl = async () => new Response(toml, { status: 200 });
     const res = await discoverSep1(
       { homeDomain: "anchor.example", displayName: "A", network: "testnet", enabled: true },
-      { fetchImpl: fetchImpl as any }
+      { fetchImpl: fetchImpl as typeof fetch }
     );
     assert.equal(res.state.status, "missing_sep24");
   });
@@ -118,7 +118,7 @@ describe("sep24 capabilities", () => {
       },
     };
     const fetchImpl = async () => new Response(JSON.stringify(json), { status: 200 });
-    const state = await probeCapabilities("https://anchor.example/sep24", { fetchImpl: fetchImpl as any });
+    const state = await probeCapabilities("https://anchor.example/sep24", { fetchImpl: fetchImpl as typeof fetch });
     assert.equal(state.status, "ok");
     if (state.status === "ok") {
       const a = state.capability.assets[0];
@@ -133,7 +133,7 @@ describe("sep24 capabilities", () => {
   it("handles code-only key", async () => {
     const json = { withdraw: { USDC: { enabled: true, fee_fixed: 0, fee_percent: 0 } } };
     const fetchImpl = async () => new Response(JSON.stringify(json), { status: 200 });
-    const state = await probeCapabilities("https://anchor.example/sep24", { fetchImpl: fetchImpl as any });
+    const state = await probeCapabilities("https://anchor.example/sep24", { fetchImpl: fetchImpl as typeof fetch });
     assert.equal(state.status, "ok");
     if (state.status === "ok") {
       assert.equal(state.capability.assets[0].code, "USDC");
@@ -142,17 +142,17 @@ describe("sep24 capabilities", () => {
   });
   it("returns unreachable on network error", async () => {
     const fetchImpl = async () => { throw new Error("boom"); };
-    const state = await probeCapabilities("https://anchor.example/sep24", { fetchImpl: fetchImpl as any });
+    const state = await probeCapabilities("https://anchor.example/sep24", { fetchImpl: fetchImpl as typeof fetch });
     assert.equal(state.status, "unreachable");
   });
   it("stale cache labelled on failure", async () => {
     const json = { withdraw: { USDC: { enabled: true } } };
     const fetchImpl = async () => new Response(JSON.stringify(json), { status: 200 });
-    await probeCapabilities("https://anchor.example/sep24", { fetchImpl: fetchImpl as any, ttlMs: 1 });
+    await probeCapabilities("https://anchor.example/sep24", { fetchImpl: fetchImpl as typeof fetch, ttlMs: 1 });
     // expire
     await new Promise((r) => setTimeout(r, 5));
     const fetchImpl2 = async () => { throw new Error("down"); };
-    const state = await probeCapabilities("https://anchor.example/sep24", { fetchImpl: fetchImpl2 as any, ttlMs: 1 });
+    const state = await probeCapabilities("https://anchor.example/sep24", { fetchImpl: fetchImpl2 as typeof fetch, ttlMs: 1 });
     assert.equal(state.status, "ok");
     if (state.status === "ok") assert.equal(state.capability.stale, true);
   });
@@ -161,10 +161,10 @@ describe("sep24 capabilities", () => {
     const json = { withdraw: { USDC: { enabled: true } } };
     const fetchImpl = async () => new Response(JSON.stringify(json), { status: 200 });
     const entry = { homeDomain: "anchor.example", displayName: "A", network: "testnet", enabled: true };
-    await getCapabilities(entry, "https://anchor.example/sep24", { fetchImpl: fetchImpl as any, ttlMs: 100000 });
+    await getCapabilities(entry, "https://anchor.example/sep24", { fetchImpl: fetchImpl as typeof fetch, ttlMs: 100000 });
     let calls = 0;
     const fetchImpl2 = async () => { calls++; return new Response("{}", { status: 200 }); };
-    const st = await getCapabilities(entry, "https://anchor.example/sep24", { fetchImpl: fetchImpl2 as any, ttlMs: 100000 });
+    const st = await getCapabilities(entry, "https://anchor.example/sep24", { fetchImpl: fetchImpl2 as typeof fetch, ttlMs: 100000 });
     assert.equal(st.status, "ok");
     assert.equal(calls, 0);
   });
@@ -172,7 +172,7 @@ describe("sep24 capabilities", () => {
     clearCapabilityCache();
     const json = { withdraw: { USDC: { enabled: true, issuer: "I1" } } };
     const fetchImpl = async () => new Response(JSON.stringify(json), { status: 200 });
-    const st = await probeCapabilities("https://anchor.example/sep24", { fetchImpl: fetchImpl as any });
+    const st = await probeCapabilities("https://anchor.example/sep24", { fetchImpl: fetchImpl as typeof fetch });
     assert.equal(st.status, "ok");
     if (st.status === "ok") {
       const a = st.capability.assets.find((x) => x.code === "USDC");
