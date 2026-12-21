@@ -136,6 +136,21 @@ jobs:
       - name: Cross-PR collision gate
         run: python3 scripts/cross_pr_collision.py --root .
 
+      # ------------------------------------------------------------------
+      # Devnet sandbox (issue #818): cheap, dependency-free checks that run on
+      # every PR so a broken compose file or shell script is caught without
+      # needing Docker to actually boot the sandbox.
+      # ------------------------------------------------------------------
+      - name: Devnet scripts parse (bash -n)
+        run: |
+          for f in scripts/devnet.sh scripts/devnet-smoke.sh scripts/devnet-faucet.sh; do
+            bash -n "$f" || exit 1
+          done
+          echo "bash -n OK"
+
+      - name: Devnet compose file parses
+        run: docker compose -f infra/docker/docker-compose.devnet.yml config --quiet
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
