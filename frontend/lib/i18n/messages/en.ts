@@ -229,6 +229,7 @@ export const en = {
     "Identity verification and bank details are collected by the anchor, not by StreamPay.",
   "cashout.start": "Start cash-out",
   "cashout.starting": "Starting…",
+  "cashout.discovering": "Discovering anchors…",
   "cashout.timeline.title": "Cash-out progress",
   "cashout.timeline.initiated": "Initiated",
   "cashout.timeline.kyc": "Identity verification (anchor)",

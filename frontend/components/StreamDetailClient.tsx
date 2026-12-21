@@ -399,7 +399,7 @@ export default function StreamDetailClient({
       {isRecipient && isStreaming && (
         <CashOutPanel
           streamId={stream.id}
-          availableAmount={displayValue}
+          availableAmount={available !== null ? available.toString() : ""}
           assetCode={assetMeta?.code}
           onCashOut={async (anchor, amt) => {
             setStatus(`Cash-out to ${anchor} for ${amt} submitted.`);

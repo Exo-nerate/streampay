@@ -215,7 +215,7 @@ export default function CashOutPanel({
       <p className="muted">{t("cashout.subtitle")}</p>
       {discovering && (
         <p role="status" aria-live="polite" className="muted">
-          {t("cashout.starting")}
+          {t("cashout.discovering")}
         </p>
       )}
 

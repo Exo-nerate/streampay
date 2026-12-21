@@ -222,6 +222,7 @@ export const de: Record<MessageKey, string> = {
     "Identitätsprüfung und Bankdaten werden vom Anker erhoben, nicht von StreamPay.",
   "cashout.start": "Auszahlen starten",
   "cashout.starting": "Wird gestartet …",
+  "cashout.discovering": "Anker werden gesucht …",
   "cashout.timeline.title": "Fortschritt der Auszahlung",
   "cashout.timeline.initiated": "Gestartet",
   "cashout.timeline.kyc": "Identitätsprüfung (Anker)",
