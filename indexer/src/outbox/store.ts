@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type Database from "better-sqlite3";
 import type { DecodedEvent } from "../types.js";
+import { ANALYTICS_DIRTY_LEDGER_KEY, ANALYTICS_DIRTY_REASON_KEY } from "../analytics/types.js";
 import type {
   OutboxConsumer,
   OutboxConsumerKind,
@@ -9,6 +10,7 @@ import type {
   OutboxReplayPage,
   OutboxStats,
   OutboxState,
+  JournalRow,
   RetractResult,
 } from "./types.js";
 
@@ -356,6 +358,13 @@ export class OutboxStore {
              AND event_seq IN (SELECT seq FROM outbox_events WHERE retracted_at IS NOT NULL)`
         )
         .run();
+      if (events.changes > 0) {
+        const markDirty = this.db.prepare(
+          "INSERT INTO analytics_counters(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+        );
+        markDirty.run(ANALYTICS_DIRTY_LEDGER_KEY, String(ledger));
+        markDirty.run(ANALYTICS_DIRTY_REASON_KEY, reason);
+      }
       return { events_retracted: events.changes, intents_retracted: intents.changes };
     })();
   }
@@ -366,10 +375,12 @@ export class OutboxStore {
   replayEvents(streamId: string, afterSeq: number, limit: number): OutboxReplayPage {
     const rows = this.db
       .prepare(
-        `SELECT seq, idempotency_key, event_id, stream_id, name, ledger, ledger_cursor, payload, ingested_at
-         FROM outbox_events
-         WHERE stream_id = ? AND seq > ? AND retracted_at IS NULL
-         ORDER BY seq ASC LIMIT ?`
+        `SELECT o.seq, o.idempotency_key, o.event_id, o.stream_id, o.name, o.ledger,
+                e.ledger_closed_at, e.tx_hash, o.ledger_cursor, o.payload, o.ingested_at
+         FROM outbox_events o
+         LEFT JOIN events e ON e.id = o.event_id
+         WHERE o.stream_id = ? AND o.seq > ? AND o.retracted_at IS NULL
+         ORDER BY o.seq ASC LIMIT ?`
       )
       .all(streamId, afterSeq, limit) as Array<Record<string, unknown>>;
     const events = rows.map((r) => ({
@@ -379,6 +390,8 @@ export class OutboxStore {
       stream_id: r.stream_id === null || r.stream_id === undefined ? null : String(r.stream_id),
       name: String(r.name),
       ledger: Number(r.ledger),
+      ledger_closed_at: String(r.ledger_closed_at),
+      tx_hash: r.tx_hash === null || r.tx_hash === undefined ? null : String(r.tx_hash),
       ledger_cursor: String(r.ledger_cursor),
       payload: this.parsePayload(r.payload),
       ingested_at: String(r.ingested_at),
@@ -407,6 +420,134 @@ export class OutboxStore {
       retracted_at: (row.retracted_at as string) ?? null,
       retract_reason: (row.retract_reason as string) ?? null,
     };
+  }
+
+  /**
+   * The whole journal, oldest first, retracted rows excluded — the feed a
+   * materialized consumer folds from its own cursor. `ledger_closed_at` comes
+   * from the event journal rather than `ingested_at`, because a projection that
+   * buckets by chain time must not drift with indexer wall clock.
+   */
+  journalAfterSeq(afterSeq: number, limit: number): JournalRow[] {
+    const rows = this.db
+      .prepare(
+        `SELECT o.seq, o.event_id, o.stream_id, o.name, o.ledger, o.ledger_cursor, o.payload,
+                COALESCE(e.ledger_closed_at, o.ingested_at) AS ledger_closed_at
+         FROM outbox_events o LEFT JOIN events e ON e.id = o.event_id
+         WHERE o.seq > ? AND o.retracted_at IS NULL
+         ORDER BY o.seq ASC LIMIT ?`
+      )
+      .all(afterSeq, limit) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      seq: Number(row.seq),
+      event_id: String(row.event_id),
+      stream_id: row.stream_id === null || row.stream_id === undefined ? null : String(row.stream_id),
+      name: String(row.name),
+      ledger: Number(row.ledger),
+      ledger_cursor: String(row.ledger_cursor),
+      ledger_closed_at: String(row.ledger_closed_at),
+      payload: this.parsePayload(row.payload),
+    }));
+  }
+
+  /**
+   * Retracted/reorg journal rows, oldest first. Retracted rows are excluded
+   * from `journalAfterSeq`; this list lets an auditor-grade export state
+   * explicitly what was excluded and why (issue #829).
+   */
+  retractedEvents(): Array<{
+    seq: number;
+    event_id: string;
+    ledger: number;
+    name: string;
+    retracted_at: string;
+    retract_reason: string | null;
+  }> {
+    const rows = this.db
+      .prepare(
+        `SELECT seq, event_id, ledger, name, retracted_at, retract_reason
+         FROM outbox_events WHERE retracted_at IS NOT NULL ORDER BY seq ASC`
+      )
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      seq: Number(row.seq),
+      event_id: String(row.event_id),
+      ledger: Number(row.ledger),
+      name: String(row.name),
+      retracted_at: String(row.retracted_at),
+      retract_reason: row.retract_reason === null || row.retract_reason === undefined ? null : String(row.retract_reason),
+    }));
+  }
+
+  /**
+   * Journal rows for one stream, or for every stream an address is party to
+   * (sender or recipient), restricted to `names`, oldest first, retracted rows
+   * excluded. Backs GraphQL subscription catch-up/resume (#894): the same
+   * journal and `seq` cursor as `replayEvents`/`journalAfterSeq`, with the scope
+   * and name filters pushed into SQL so a resume never scans unrelated events.
+   */
+  journalForScopeAfterSeq(query: {
+    streamId?: string;
+    address?: string;
+    names: readonly string[];
+    afterSeq: number;
+    limit: number;
+  }): JournalRow[] {
+    if (query.names.length === 0) return [];
+    const marks = query.names.map(() => "?").join(", ");
+    const scopeSql =
+      query.streamId !== undefined
+        ? "o.stream_id = ?"
+        : "o.stream_id IN (SELECT stream_id FROM streams WHERE sender = ? OR recipient = ?)";
+    const scopeArgs = query.streamId !== undefined ? [query.streamId] : [query.address, query.address];
+    const rows = this.db
+      .prepare(
+        `SELECT o.seq, o.event_id, o.stream_id, o.name, o.ledger, o.ledger_cursor, o.payload,
+                COALESCE(e.ledger_closed_at, o.ingested_at) AS ledger_closed_at
+         FROM outbox_events o LEFT JOIN events e ON e.id = o.event_id
+         WHERE ${scopeSql} AND o.name IN (${marks}) AND o.seq > ? AND o.retracted_at IS NULL
+         ORDER BY o.seq ASC LIMIT ?`
+      )
+      .all(...scopeArgs, ...query.names, query.afterSeq, query.limit) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      seq: Number(row.seq),
+      event_id: String(row.event_id),
+      stream_id: row.stream_id === null || row.stream_id === undefined ? null : String(row.stream_id),
+      name: String(row.name),
+      ledger: Number(row.ledger),
+      ledger_cursor: String(row.ledger_cursor),
+      ledger_closed_at: String(row.ledger_closed_at),
+      payload: this.parsePayload(row.payload),
+    }));
+  }
+
+  /**
+   * The stream's deposit as the journal had it just before `seq`: the latest
+   * `stream_created` / `stream_topped_up` row below it. Lets a subscription
+   * decide deterministically whether a withdrawal settled the stream, both
+   * live and on replay (the contract emits no "completed" event).
+   */
+  depositBeforeSeq(streamId: string, seq: number): string | null {
+    const row = this.db
+      .prepare(
+        `SELECT name, payload FROM outbox_events
+         WHERE stream_id = ? AND seq < ? AND retracted_at IS NULL
+           AND name IN ('stream_created', 'stream_topped_up')
+         ORDER BY seq DESC LIMIT 1`
+      )
+      .get(streamId, seq) as { name: string; payload: unknown } | undefined;
+    if (!row) return null;
+    const payload = this.parsePayload(row.payload);
+    const value = row.name === "stream_created" ? payload.deposit : payload.new_deposit;
+    return value === undefined || value === null ? null : String(value);
+  }
+
+  /** Highest journal row that has not been retracted. */
+  journalTip(): { seq: number; ledger: number } {
+    const row = this.db
+      .prepare("SELECT MAX(seq) AS seq, MAX(ledger) AS ledger FROM outbox_events WHERE retracted_at IS NULL")
+      .get() as { seq: number | null; ledger: number | null };
+    return { seq: row.seq ?? 0, ledger: row.ledger ?? 0 };
   }
 
   getIntent(id: number): OutboxIntent | undefined {

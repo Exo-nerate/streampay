@@ -2,18 +2,21 @@
  * Core type definitions for StreamPay event notifications.
  */
 
-export type NotificationChannelType = "webhook" | "email" | "telegram";
+export type NotificationChannelType = "webhook" | "email" | "telegram" | "sms" | "web_push";
 
 export type StreamEventType =
   | "claim"       // Recipient claimed/withdrew accrued funds
   | "liveness"    // TTL Sentinel warning/critical cliff alert
   | "cancel"      // Stream was cancelled
   | "created"     // New stream created
-  | "topped_up";  // Additional funds deposited into stream
+  | "topped_up"   // Additional funds deposited into stream
+  | "paused"      // Stream was paused
+  | "resumed"     // Stream was resumed
+  | "payroll_funding_shortfall"; // Payroll funding below cumulative requirement (#857)
 
 export type NotificationDigestOption = "instant" | "hourly_digest" | "daily_digest";
 
-export type SubscriptionStatus = "active" | "paused" | "bounced";
+export type SubscriptionStatus = "active" | "paused" | "bounced" | "unsubscribed";
 
 export interface WebhookConfig {
   url: string;
@@ -31,10 +34,33 @@ export interface TelegramConfig {
   handle?: string;
 }
 
+export interface SmsConfig {
+  phoneNumber: string; // E.164 format e.g. +15551234567
+}
+
+export interface WebPushSubscriptionKeys {
+  p256dh: string;
+  auth: string;
+}
+
+export interface WebPushConfig {
+  endpoint: string;
+  keys: WebPushSubscriptionKeys;
+}
+
+export interface QuietHoursConfig {
+  enabled: boolean;
+  startHour: number; // 0..23 in `timezone`
+  endHour: number;   // 0..23 in `timezone`
+  timezone: string;  // IANA timezone e.g. "UTC", "America/New_York"
+}
+
 export interface SubscriptionConfig {
   webhook?: WebhookConfig;
   email?: EmailConfig;
   telegram?: TelegramConfig;
+  sms?: SmsConfig;
+  web_push?: WebPushConfig;
 }
 
 export interface StreamEventPayload {
@@ -48,6 +74,11 @@ export interface StreamEventPayload {
   remainingLedgers?: number;
   reason?: string;
   txHash?: string;
+  claimThreshold?: {
+    threshold: string;
+    claimable: string;
+    claimUrl: string;
+  };
 }
 
 export interface StreamEvent {
@@ -67,9 +98,35 @@ export interface Subscription {
   digest: NotificationDigestOption;
   status: SubscriptionStatus;
   verifiedAt: number;
+  destinationVerified?: boolean;
+  quietHours?: QuietHoursConfig;
   consecutiveFailures: number;
   lastDeliveredAt?: number;
   bounceReason?: string;
+  unsubscribedAt?: number;
+  unsubscribeReason?: string;
+  /**
+   * IANA time zone the digest schedule is evaluated in (e.g. "America/New_York").
+   * Absent on subscriptions created before #875: those keep their original
+   * behaviour exactly (the existing non-timezone digest queue and quiet hours).
+   */
+  timeZone?: string;
+  /** Local hour (0-23) a `daily_digest` fires at. Only set alongside `timeZone`. */
+  digestHourLocal?: number;
+  /** Unix seconds of the next scheduled digest fire (timezone digests only). */
+  nextDigestAt?: number;
+  /** Unix seconds of the scheduled fire time of the last served digest period. */
+  lastDigestPeriodAt?: number;
+  /** Consecutive failed digest deliveries; cleared on success. */
+  digestFailures?: number;
+  /** Unix seconds when a failed digest is retried. */
+  digestRetryAt?: number;
+  /** Unix seconds of the period a pending retry belongs to (keeps its idempotency key). */
+  digestRetryPeriodAt?: number;
+  /** Total buffered digest events discarded (expired or over the buffer cap). */
+  droppedDigestEvents?: number;
+  /** The most recent discard of buffered digest events. */
+  lastDigestDrop?: { reason: string; count: number; at: number };
   createdAt: number;
   updatedAt: number;
 }
@@ -94,6 +151,8 @@ export interface OutgoingNotification {
   config: SubscriptionConfig;
   attempt: number;
   createdAt: number;
+  /** Every event batched into this notification when it is a scheduled digest. */
+  digestEvents?: StreamEvent[];
 }
 
 /**
@@ -110,4 +169,53 @@ export interface ChallengeMessage {
   timestamp: number;
   expiresAt: number;
   message: string;
+}
+
+export type AuditActorProofType = "signature_challenge" | "none";
+
+export type AuditSource = "UI" | "API";
+
+export type AuditActionType =
+  | "subscribe"
+  | "unsubscribe"
+  | "update"
+  | "status_change";
+
+export type AuditOutcome = "applied" | "rejected" | "no_op";
+
+export interface AuditFieldChange {
+  readonly field: string;
+  readonly before: unknown;
+  readonly after: unknown;
+}
+
+export interface NotificationAuditEntry {
+  readonly id: string;
+  readonly sequence: number;
+  readonly address: string;
+  readonly subscriptionId?: string;
+  readonly timestamp: number;
+  readonly action: AuditActionType;
+  readonly outcome: AuditOutcome;
+  readonly actorProofType: AuditActorProofType;
+  readonly source: AuditSource;
+  readonly destinationMasked?: string;
+  readonly changes: readonly AuditFieldChange[];
+  readonly reason?: string;
+}
+
+export interface AuditContext {
+  actorProofType?: AuditActorProofType;
+  source?: AuditSource;
+  reason?: string;
+}
+
+export interface AuditHistoryPage {
+  entries: NotificationAuditEntry[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+  hasMore: boolean;
+  prunedCount: number;
 }

@@ -1,8 +1,10 @@
 /**
- * WCAG 2.1 AA Accessibility Gate
+ * WCAG 2.2 AA Accessibility Gate
  *
- * Runs axe-core against representative HTML snapshots of every page/component
- * in the app. Uses JSDOM so no browser is needed — the test runs in Node's
+ * Runs axe-core against representative HTML snapshots of components, plus
+ * a route inventory (bottom of file). Real page components are rendered
+ * and axe-checked in tests/a11y-routes.spec.tsx; routes not rendered there
+ * are recorded as uncovered, not claimed. Uses JSDOM so no browser is needed — the test runs in Node's
  * built-in test runner via `npm run test:a11y`.
  *
  * Baseline exceptions: any rule disabled here must carry a justification
@@ -17,6 +19,10 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { JSDOM } from "jsdom";
 import axe from "axe-core";
+import {
+  createModalFocusController,
+  getFocusableElements,
+} from "../lib/modal-focus.ts";
 
 const require = createRequire(import.meta.url);
 
@@ -52,7 +58,7 @@ async function runAxe(
     (window as unknown as { axe: typeof axe }).axe.run(
       window.document.querySelector(context) ?? window.document,
       {
-        runOnly: { type: "tag", values: ["wcag2aa", "wcag21aa", "best-practice"] },
+        runOnly: { type: "tag", values: ["wcag2aa", "wcag21aa", "wcag22aa", "best-practice"] },
         rules: Object.fromEntries(
           disabledRules.map((id) => [id, { enabled: false }])
         ),
@@ -320,11 +326,13 @@ describe("Toast notifications", () => {
   test("success toast passes WCAG 2.1 AA", async () => {
     const html = withLayout(`
 <main class="wrap"><h1>StreamPay</h1></main>
-<div class="toast-container" role="region" aria-label="Notifications" aria-live="polite">
-  <div class="toast-item toast-success" role="status">
+<div class="sr-only" data-live-region aria-live="polite" aria-atomic="true">Stream #1 created successfully.</div>
+<div class="toast-container" role="region" aria-label="Notifications">
+  <div class="toast-item toast-success">
     <span class="toast-icon" aria-hidden="true">✓</span>
+    <span class="sr-only">Success: </span>
     <div class="toast-message">Stream #1 created successfully.</div>
-    <button type="button" class="toast-close" aria-label="Dismiss notification">×</button>
+    <button type="button" class="toast-close" aria-label="Dismiss success notification">×</button>
   </div>
 </div>`);
 
@@ -335,11 +343,13 @@ describe("Toast notifications", () => {
   test("error toast passes WCAG 2.1 AA", async () => {
     const html = withLayout(`
 <main class="wrap"><h1>StreamPay</h1></main>
-<div class="toast-container" role="region" aria-label="Notifications" aria-live="assertive">
-  <div class="toast-item toast-error" role="alert">
+<div class="sr-only" data-live-region aria-live="assertive" aria-atomic="true">Transaction failed. Check your wallet balance.</div>
+<div class="toast-container" role="region" aria-label="Notifications">
+  <div class="toast-item toast-error" tabindex="-1">
     <span class="toast-icon" aria-hidden="true">✕</span>
+    <span class="sr-only">Error: </span>
     <div class="toast-message">Transaction failed. Check your wallet balance.</div>
-    <button type="button" class="toast-close" aria-label="Dismiss notification">×</button>
+    <button type="button" class="toast-close" aria-label="Dismiss error notification">×</button>
   </div>
 </div>`);
 
@@ -740,49 +750,266 @@ describe("Protocol Benchmark Dashboard", () => {
   });
 });
 
+// ===========================================================================
+// 11. Modal keyboard contract (issue #508)
+//
+// The dialogs share one focus controller (lib/modal-focus.ts): initial focus
+// lands on the labelled title, Tab/Shift+Tab cycle inside, Escape dismisses,
+// and closing returns focus to the opener. These tests exercise that
+// controller against a real JSDOM document, so a regression fails here rather
+// than in a browser manual pass.
+// ===========================================================================
+describe("WalletModal keyboard contract", () => {
+  const DIALOG_MARKUP = `
+    <button id="trigger">Connect wallet</button>
+    <div id="dialog" role="dialog" aria-modal="true" aria-labelledby="wallet-modal-title">
+      <h2 id="wallet-modal-title" tabindex="-1" data-autofocus>Connect a wallet</h2>
+      <button id="close" aria-label="Close wallet picker">×</button>
+      <button id="freighter">Freighter</button>
+      <a id="albedo" href="#albedo">Albedo</a>
+    </div>`;
 
-// ===========================================================================
-// 11. CashOutPanel
-// ===========================================================================
-describe("CashOutPanel", () => {
-  test("passes WCAG 2.1 AA", async () => {
+  function build() {
+    const dom = new JSDOM(`<!DOCTYPE html><html><body>${DIALOG_MARKUP}</body></html>`, {
+      pretendToBeVisual: true,
+    });
+    return { win: dom.window, doc: dom.window.document };
+  }
+
+  function press(
+    win: JSDOM["window"],
+    target: EventTarget,
+    key: string,
+    shiftKey = false
+  ): KeyboardEvent {
+    const event = new win.KeyboardEvent("keydown", {
+      key,
+      shiftKey,
+      bubbles: true,
+      cancelable: true,
+    });
+    target.dispatchEvent(event);
+    return event;
+  }
+
+  test("moves initial focus to the labelled title", () => {
+    const { doc } = build();
+    const trigger = doc.getElementById("trigger") as HTMLElement;
+    trigger.focus();
+
+    const controller = createModalFocusController({
+      container: doc.getElementById("dialog") as HTMLElement,
+      onClose: () => {},
+      ownerDocument: doc,
+    });
+    controller.activate();
+
+    assert.equal(doc.activeElement?.id, "wallet-modal-title");
+  });
+
+  test("lists only tab-reachable controls inside the dialog", () => {
+    const { doc } = build();
+    const ids = getFocusableElements(
+      doc.getElementById("dialog") as HTMLElement
+    ).map((element) => element.id);
+    assert.deepEqual(ids, ["close", "freighter", "albedo"]);
+  });
+
+  test("wraps Tab from the last control to the first", () => {
+    const { win, doc } = build();
+    const controller = createModalFocusController({
+      container: doc.getElementById("dialog") as HTMLElement,
+      onClose: () => {},
+      ownerDocument: doc,
+    });
+    controller.activate();
+
+    const last = doc.getElementById("albedo") as HTMLElement;
+    last.focus();
+    const event = press(win, last, "Tab");
+
+    assert.equal(event.defaultPrevented, true);
+    assert.equal(doc.activeElement?.id, "close");
+  });
+
+  test("wraps Shift+Tab from the first control to the last", () => {
+    const { win, doc } = build();
+    const controller = createModalFocusController({
+      container: doc.getElementById("dialog") as HTMLElement,
+      onClose: () => {},
+      ownerDocument: doc,
+    });
+    controller.activate();
+
+    const first = doc.getElementById("close") as HTMLElement;
+    first.focus();
+    const event = press(win, first, "Tab", true);
+
+    assert.equal(event.defaultPrevented, true);
+    assert.equal(doc.activeElement?.id, "albedo");
+  });
+
+  test("leaves Tab in the middle of the dialog to the browser", () => {
+    const { win, doc } = build();
+    const controller = createModalFocusController({
+      container: doc.getElementById("dialog") as HTMLElement,
+      onClose: () => {},
+      ownerDocument: doc,
+    });
+    controller.activate();
+
+    const middle = doc.getElementById("freighter") as HTMLElement;
+    middle.focus();
+    const event = press(win, middle, "Tab");
+
+    assert.equal(event.defaultPrevented, false);
+  });
+
+  test("dismisses on Escape", () => {
+    const { win, doc } = build();
+    let closed = 0;
+    const controller = createModalFocusController({
+      container: doc.getElementById("dialog") as HTMLElement,
+      onClose: () => {
+        closed += 1;
+      },
+      ownerDocument: doc,
+    });
+    controller.activate();
+
+    const event = press(win, doc, "Escape");
+
+    assert.equal(closed, 1);
+    assert.equal(event.defaultPrevented, true);
+  });
+
+  test("restores focus to the opener on close", () => {
+    const { doc } = build();
+    const trigger = doc.getElementById("trigger") as HTMLElement;
+    trigger.focus();
+
+    const controller = createModalFocusController({
+      container: doc.getElementById("dialog") as HTMLElement,
+      onClose: () => {},
+      ownerDocument: doc,
+    });
+    controller.activate();
+    assert.notEqual(doc.activeElement?.id, "trigger");
+
+    controller.deactivate();
+    assert.equal(doc.activeElement?.id, "trigger");
+  });
+
+  test("dialog semantics pass WCAG 2.1 AA", async () => {
     const html = withLayout(`
-<main class="wrap">
-  <section class="card" aria-labelledby="cashout-heading-42">
-    <h2 id="cashout-heading-42">Cash out to fiat</h2>
-    <p class="muted">Convert your accrued stream balance to fiat through a regulated anchor.</p>
-    <div class="row">
-      <div>
-        <label for="cashout-amount-42">Amount to cash out</label>
-        <input id="cashout-amount-42" type="text" value="6000000000" />
-        <span id="cashout-amount-hint-42" class="sr-only">Defaults to your full available balance.</span>
-      </div>
-      <div>
-        <label for="cashout-anchor-42">Anchor</label>
-        <select id="cashout-anchor-42">
-          <option value="anchor-a.example">Anchor A — Anchor fee 0.01</option>
-        </select>
-      </div>
-    </div>
-    <p class="warn" role="note">This anchor charges 6.00% — above the 5% warning threshold.</p>
-    <p class="muted">Identity verification and bank details are collected by the anchor, not by StreamPay.</p>
-    <p role="status" aria-live="polite">Ready to cash out.</p>
-    <div>
-      <button type="button" aria-describedby="cashout-start-hint-42">Start cash-out</button>
-      <span id="cashout-start-hint-42" class="sr-only">6000000000 XLM</span>
-    </div>
-    <section aria-labelledby="cashout-timeline-42">
-      <h3 id="cashout-timeline-42">Cash-out progress</h3>
-      <ol>
-        <li aria-current="step"><span aria-hidden="true">●</span>Initiated</li>
-        <li><span aria-hidden="true">○</span>Identity verification (anchor)</li>
-        <li><span aria-hidden="true">○</span>Quote received</li>
-        <li><span aria-hidden="true">○</span>Completed</li>
-      </ol>
-    </section>
-  </section>
-</main>`);
+<main class="wrap"><h1>Wallet</h1></main>
+<div role="dialog" aria-modal="true" aria-labelledby="wallet-modal-title">
+  <h2 id="wallet-modal-title">Connect a wallet</h2>
+  <button type="button" aria-label="Close wallet picker">×</button>
+  <ul>
+    <li><button type="button">Freighter</button></li>
+    <li><a href="https://albedo.link/install">Albedo — Install ↗</a></li>
+  </ul>
+</div>`);
+
     const violations = await runAxe(html);
-    assertNoViolations(violations, "CashOutPanel");
+    assertNoViolations(violations, "WalletModal dialog");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Route inventory + seeded-violation check (#842)
+//
+// Honest scope: this file's hand-written snapshots above are representative
+// component markup, NOT the real routes. Real page components are rendered
+// and axe-checked in tests/a11y-routes.spec.tsx (vitest, part of `npm test`)
+// for the routes listed in RENDERED_ROUTES. Every other app route is listed
+// in UNCOVERED_ROUTES with the reason it cannot render here yet — it is not
+// claimed as covered. Adding a new route fails this test until it is either
+// rendered for real or explicitly recorded as uncovered.
+// ---------------------------------------------------------------------------
+describe("route a11y coverage inventory (#842)", () => {
+  // Rendered for real in tests/a11y-routes.spec.tsx: every app route,
+  // with chain/indexer/API reads fixture-stubbed at the module boundary
+  // and async server pages awaited with fixture params.
+  const RENDERED_ROUTES = new Set([
+    "/",
+    "/address/[addr]",
+    "/analytics",
+    "/benchmarks",
+    "/compare",
+    "/docs",
+    "/embed/frame",
+    "/governance",
+    "/listings",
+    "/passkey",
+    "/pay/[ref]",
+    "/rum",
+    "/settings",
+    "/settings/notifications",
+    "/settings/screening",
+    "/settings/telemetry",
+    "/settings/webhooks",
+    "/settings/calendar",
+    "/settings/cash-out",
+    "/settings/salary-bands",
+    "/simulator",
+    "/status",
+    "/stream/[id]",
+    "/templates",
+    "/templates/[id]/history",
+    "/tx-builder",
+  ]);
+
+  const UNCOVERED_ROUTES: Record<string, string> = {
+    "/share/[ref]": "needs share-ref param + chain fixtures; PublicStreamView has its own spec",
+  };
+
+  test("every Next.js app route is rendered for real or recorded uncovered", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const appDir = path.resolve(import.meta.dirname, "../app");
+
+    function collectRoutes(dir: string, prefix = ""): string[] {
+      const routes: string[] = [];
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (entry.isDirectory()) {
+          if (entry.name === "api" || entry.name === "__mocks__") continue;
+          routes.push(...collectRoutes(path.join(dir, entry.name), `${prefix}/${entry.name}`));
+        } else if (entry.name === "page.tsx") {
+          routes.push(prefix || "/");
+        }
+      }
+      return routes;
+    }
+
+    const discovered = collectRoutes(appDir).sort();
+    assert.ok(discovered.length > 0, "Expected at least one app route");
+    for (const route of discovered) {
+      assert.ok(
+        RENDERED_ROUTES.has(route) || Boolean(UNCOVERED_ROUTES[route]),
+        `Route "${route}" is unclassified: render it in tests/a11y-routes.spec.tsx ` +
+          `or record it in UNCOVERED_ROUTES with a reason (do not claim fake coverage)`
+      );
+    }
+    // No stale claims: every rendered/uncovered entry must still exist.
+    for (const route of [...RENDERED_ROUTES, ...Object.keys(UNCOVERED_ROUTES)]) {
+      assert.ok(discovered.includes(route), `Stale a11y inventory entry "${route}"`);
+    }
+  });
+
+  test("seeded WCAG 2.2 AA violation fails the axe gate", async () => {
+    // Seed violations the AA + best-practice tag set actually catches in
+    // jsdom (button-name/image-alt are wcag2a, outside this gate's tags):
+    // a skipped heading level and content outside any landmark.
+    const seededHtml = withLayout(`
+<div class="wrap">
+  <h1>Seeded violation</h1>
+  <h3>Skipped heading level</h3>
+</div>`);
+    const violations = await runAxe(seededHtml);
+    const ids = violations.map((v) => v.id);
+    assert.ok(ids.includes("heading-order"), `Expected heading-order, got ${ids.join(", ")}`);
+    assert.ok(ids.includes("region"), `Expected region, got ${ids.join(", ")}`);
   });
 });

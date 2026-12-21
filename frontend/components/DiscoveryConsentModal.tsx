@@ -1,7 +1,8 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import type { StreamView } from "@/lib/stellar";
+import { useModalFocus } from "@/lib/use-modal-focus";
 import {
   computeRateBucket,
   computeDurationBucket,
@@ -48,6 +49,11 @@ export default function DiscoveryConsentModal({
     };
   } | null>(null);
   const [existingListingId, setExistingListingId] = useState<string | null>(null);
+  const cardRef = useRef<HTMLDivElement>(null);
+
+  // Same focus contract as WalletModal: inside on open, trapped while open,
+  // Escape dismisses, opener regains focus on close.
+  useModalFocus(cardRef, isOpen, onClose);
 
   const durationSecs = Math.max(1, stream.endTime - stream.startTime);
   const rateBucket = computeRateBucket(stream.deposit, durationSecs);
@@ -214,13 +220,16 @@ export default function DiscoveryConsentModal({
 
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="discovery-consent-title"
       style={{
         position: "fixed",
         top: 0,
         left: 0,
         right: 0,
         bottom: 0,
-        backgroundColor: "rgba(10, 14, 22, 0.85)",
+        backgroundColor: "var(--surface-scrim)",
         backdropFilter: "blur(4px)",
         display: "flex",
         alignItems: "center",
@@ -230,6 +239,7 @@ export default function DiscoveryConsentModal({
       }}
     >
       <div
+        ref={cardRef}
         className="card"
         style={{
           maxWidth: "560px",
@@ -239,9 +249,17 @@ export default function DiscoveryConsentModal({
         }}
       >
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-          <h2 style={{ margin: 0, fontSize: "20px" }}>Discovery Directory Listing</h2>
+          <h2
+            id="discovery-consent-title"
+            tabIndex={-1}
+            data-autofocus
+            style={{ margin: 0, fontSize: "20px", outline: "none" }}
+          >
+            Discovery Directory Listing
+          </h2>
           <button
             onClick={onClose}
+            aria-label="Close discovery listing dialog"
             style={{
               background: "transparent",
               color: "var(--muted)",
@@ -262,7 +280,7 @@ export default function DiscoveryConsentModal({
         {/* Live Payload Preview */}
         <div
           style={{
-            background: "#0d1320",
+            background: "var(--surface-inset)",
             border: "1px solid var(--line)",
             borderRadius: "8px",
             padding: "14px",
@@ -281,7 +299,7 @@ export default function DiscoveryConsentModal({
               <tr>
                 <td style={{ color: "var(--muted)" }}>Flow Rate Band</td>
                 <td>
-                  <span className="status-badge" style={{ background: "#312e81", color: "#c7d2fe" }}>
+                  <span className="status-badge">
                     {rateBucket}
                   </span>
                 </td>
@@ -289,7 +307,7 @@ export default function DiscoveryConsentModal({
               <tr>
                 <td style={{ color: "var(--muted)" }}>Duration Band</td>
                 <td>
-                  <span className="status-badge" style={{ background: "#1e293b", color: "#94a3b8" }}>
+                  <span className="status-badge" style={{ background: "var(--surface-subtle)", color: "var(--foreground-muted)", border: "1px solid var(--border-default)" }}>
                     {durationBucket}
                   </span>
                 </td>
@@ -317,7 +335,7 @@ export default function DiscoveryConsentModal({
             borderRadius: "8px",
             padding: "12px",
             marginBottom: "16px",
-            background: shareAddress ? "rgba(139, 124, 255, 0.08)" : "transparent",
+            background: shareAddress ? "var(--accent-subtle)" : "transparent",
           }}
         >
           <label style={{ display: "flex", alignItems: "flex-start", gap: "10px", margin: 0, cursor: "pointer" }}>
@@ -345,7 +363,7 @@ export default function DiscoveryConsentModal({
             style={{
               padding: "10px 12px",
               borderRadius: "6px",
-              background: "rgba(57, 197, 255, 0.12)",
+              background: "var(--status-info-subtle)",
               color: "var(--accent2)",
               fontSize: "13px",
               marginBottom: "12px",
@@ -380,8 +398,8 @@ export default function DiscoveryConsentModal({
               disabled={loading}
               onClick={handleWithdraw}
               style={{
-                background: "var(--red)",
-                color: "#fff",
+                background: "var(--status-danger-button)",
+                color: "var(--foreground-on-danger)",
               }}
             >
               {loading ? "Revoking..." : "Withdraw Listing (Unilateral)"}

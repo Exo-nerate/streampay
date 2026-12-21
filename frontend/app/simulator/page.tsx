@@ -3,6 +3,12 @@
 import { useState, useId } from "react";
 import Link from "next/link";
 import { streamedAt, computeVestingAccrual } from "@/lib/oracle";
+import {
+  VESTING_PRESETS,
+  computeVestingReleaseAt,
+} from "@/lib/vesting-templates";
+import TemplatePreflightPanel from "@/components/TemplatePreflightPanel";
+import { useT } from "@/lib/i18n/provider";
 
 interface SegmentInput {
   duration: number;
@@ -10,12 +16,14 @@ interface SegmentInput {
 }
 
 export default function SimulatorPage() {
+  const t = useT();
   const [totalDeposit, setTotalDeposit] = useState<number>(10000);
   const [totalDuration, setTotalDuration] = useState<number>(3600); // 1 hour in seconds
   const [cliffDuration, setCliffDuration] = useState<number>(600); // 10 minutes
   const [cliffPercent, setCliffPercent] = useState<number>(20); // 20%
   const [timeCursor, setTimeCursor] = useState<number>(1800); // 30 minutes
   const [useSegments, setUseSegments] = useState<boolean>(false);
+  const [selectedPresetId, setSelectedPresetId] = useState<string>("custom");
   const [segments, setSegments] = useState<SegmentInput[]>([
     { duration: 1800, percent: 40 },
     { duration: 1800, percent: 60 },
@@ -56,13 +64,51 @@ export default function SimulatorPage() {
       : undefined,
   };
 
+  const activePreset = VESTING_PRESETS.find((p) => p.id === selectedPresetId) ?? null;
+
   const pureContractAccrued = streamedAt(depositBig, durationBig, cursorBig);
-  const scheduleAccrued = computeVestingAccrual(accrualParams, cursorBig);
+  const scheduleAccrued = activePreset
+    ? computeVestingReleaseAt(
+        depositBig,
+        0,
+        totalDuration,
+        {
+          ...activePreset.descriptor,
+          cliffSeconds:
+            activePreset.descriptor.kind === "cliff_linear"
+              ? Math.min(cliffDuration, Math.max(1, totalDuration - 1))
+              : 0,
+          intervalSeconds:
+            activePreset.descriptor.kind === "graded"
+              ? Math.max(1, Math.floor(totalDuration / activePreset.descriptor.stepCount))
+              : 0,
+        },
+        Number(cursorBig)
+      )
+    : computeVestingAccrual(accrualParams, cursorBig);
 
   const steps = 100;
   const chartPoints = Array.from({ length: steps + 1 }, (_, i) => {
     const t = (BigInt(i) * durationBig) / BigInt(steps);
-    const accrued = computeVestingAccrual(accrualParams, t);
+    const accrued = activePreset
+      ? computeVestingReleaseAt(
+          depositBig,
+          0,
+          totalDuration,
+          {
+            ...activePreset.descriptor,
+            cliffSeconds:
+              activePreset.descriptor.kind === "cliff_linear"
+                ? Math.min(cliffDuration, Math.max(1, totalDuration - 1))
+                : 0,
+            intervalSeconds:
+              activePreset.descriptor.kind === "graded"
+                ? Math.max(1, Math.floor(totalDuration / activePreset.descriptor.stepCount))
+                : 0,
+          },
+          Number(t)
+        )
+      : computeVestingAccrual(accrualParams, t);
     return {
       t: Number(t),
       accrued: Number(accrued),
@@ -120,6 +166,22 @@ export default function SimulatorPage() {
       {/* ------------------------------------------------------------------ */}
       <section className="card" aria-labelledby={paramsHeadingId}>
         <h2 id={paramsHeadingId}>Schedule Parameters</h2>
+        <div style={{ marginBottom: "16px" }}>
+          <label htmlFor={`${uid}-preset`}>{t("simulator.preset")}</label>
+          <select
+            id={`${uid}-preset`}
+            value={selectedPresetId}
+            onChange={(e) => setSelectedPresetId(e.target.value)}
+            style={{ marginLeft: "8px", padding: "4px 8px" }}
+          >
+            <option value="custom">{t("simulator.customSchedule")}</option>
+            {VESTING_PRESETS.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.label}
+              </option>
+            ))}
+          </select>
+        </div>
         <div className="row">
           <div>
             <label htmlFor={depositId}>
@@ -295,7 +357,7 @@ export default function SimulatorPage() {
         </div>
 
         <div className="row" style={{ marginTop: "16px" }}>
-          <div style={{ padding: "12px", background: "#0b121e", borderRadius: "8px", border: "1px solid var(--line)" }}>
+          <div style={{ padding: "12px", background: "var(--surface-inset)", borderRadius: "8px", border: "1px solid var(--line)" }}>
             <span className="muted" id={vestingLabelId}>
               Claimable at t (Vesting Schedule)
             </span>
@@ -311,7 +373,7 @@ export default function SimulatorPage() {
             </span>
           </div>
 
-          <div style={{ padding: "12px", background: "#0b121e", borderRadius: "8px", border: "1px solid var(--line)" }}>
+          <div style={{ padding: "12px", background: "var(--surface-inset)", borderRadius: "8px", border: "1px solid var(--line)" }}>
             <span className="muted" id={linearLabelId}>
               Contract Pure streamed_at (Linear)
             </span>
@@ -347,7 +409,7 @@ export default function SimulatorPage() {
             style={{
               width: "100%",
               maxWidth: `${svgWidth}px`,
-              background: "#080c14",
+              background: "var(--surface-chart)",
               borderRadius: "8px",
               border: "1px solid var(--line)",
             }}
@@ -369,13 +431,13 @@ export default function SimulatorPage() {
             <line
               x1={padding} y1={svgHeight - padding}
               x2={svgWidth - padding} y2={svgHeight - padding}
-              stroke="#22304a"
+              stroke="var(--chart-grid)"
               aria-hidden="true"
             />
             <line
               x1={padding} y1={padding}
               x2={padding} y2={svgHeight - padding}
-              stroke="#22304a"
+              stroke="var(--chart-grid)"
               aria-hidden="true"
             />
 
@@ -424,7 +486,7 @@ export default function SimulatorPage() {
               cy={cursorY}
               r="5"
               fill="var(--green)"
-              stroke="#fff"
+              stroke="var(--focus-ring-inner)"
               strokeWidth="2"
               aria-hidden="true"
             />
@@ -469,6 +531,10 @@ export default function SimulatorPage() {
           )}
         </div>
       </section>
+
+      {/* Template validation + policy preflight (#793), live policy read */}
+      <TemplatePreflightPanel />
+
     </main>
   );
 }

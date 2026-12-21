@@ -9,7 +9,10 @@ import { describeError } from "@/lib/errors";
 import type { StreamArgs, StreamView } from "@/lib/stream-types";
 import { loadStreamIds, saveStreamId } from "@/lib/storage";
 import { useWallet } from "@/lib/wallet-context";
+import { useT } from "@/lib/i18n/provider";
 import WalletButton from "@/components/WalletButton";
+import EmptyState from "@/components/EmptyState";
+import DustSweepPanel from "@/components/DustSweepPanel";
 
 const StreamForm = lazy(() => import("@/components/StreamForm"));
 const StreamList = lazy(() => import("@/components/StreamList"));
@@ -22,6 +25,7 @@ const ROLES = ["recipient", "sender"] as const;
 const STREAM_READ_BATCH_SIZE = 5;
 
 export default function Dashboard() {
+  const t = useT();
   const { address, signTransaction } = useWallet();
   const [streams, setStreams] = useState<StreamView[]>([]);
   const [status, setStatus] = useState<string>("");
@@ -161,6 +165,7 @@ export default function Dashboard() {
 
       <Suspense fallback={<PanelLoading />}>
       <StreamForm
+          sender={address}
           onCreate={async (args: StreamArgs) => {
             setError("");
             try {
@@ -205,6 +210,13 @@ export default function Dashboard() {
             Discover on-chain
           </button>
         </div>
+        {streams.length === 0 ? (
+          <EmptyState
+            title={t("empty.dashboard.title")}
+            body={t("empty.dashboard.body")}
+            action={{ href: "/listings", label: t("empty.dashboard.action") }}
+          />
+        ) : (
         <Suspense fallback={<PanelLoading />}>
           <StreamList
             streams={streams}
@@ -248,7 +260,28 @@ export default function Dashboard() {
             onRefresh={(id) => refresh(id)}
           />
         </Suspense>
+        )}
       </section>
+
+      <DustSweepPanel
+        streams={streams}
+        address={address}
+        onClaim={async (id, amount) => {
+          try {
+            const { withdrawFromStream } = await import("@/lib/stellar");
+            await withdrawFromStream(
+              address,
+              id,
+              amount.toString(),
+              signTransaction
+            );
+            setStatus(`Claimed ${amount.toString()} units from stream #${id}.`);
+            await refresh(id);
+          } catch (e) {
+            setError(describeError(e));
+          }
+        }}
+      />
     </main>
   );
 }
