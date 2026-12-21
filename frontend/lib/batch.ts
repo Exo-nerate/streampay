@@ -1,3 +1,5 @@
+import { MAX_DURATION_SECONDS } from "./protocol-limits.ts";
+
 export interface BatchStreamEntry {
   recipient: string;
   deposit: string;
@@ -5,7 +7,6 @@ export interface BatchStreamEntry {
 }
 
 const I128_MAX = (1n << 127n) - 1n;
-const MAX_DURATION_SECONDS = 3_155_760_000n;
 
 /** Parses address,rate,duration rows; rate is smallest token units per second. */
 export function parseBatchCsv(csv: string): BatchStreamEntry[] {
@@ -41,7 +42,7 @@ export function parseBatchCsv(csv: string): BatchStreamEntry[] {
     if (rate <= 0n || duration <= 0n) {
       throw new Error(`CSV row ${index + 1}: rate and duration must be positive.`);
     }
-    if (duration > MAX_DURATION_SECONDS) {
+    if (duration > BigInt(MAX_DURATION_SECONDS)) {
       throw new Error(`CSV row ${index + 1}: duration exceeds the 100-year stream limit.`);
     }
 
@@ -248,9 +249,9 @@ export function detectStaleSelections(
 }
 
 /**
- * Contract batch entrypoints and registry error codes in contracts/streaming-payments/src/lib.rs:
- * - `withdraw_many` at line 1462
- * - `create_streams_batch` at line 1097
+ * Contract batch entrypoints and registry error codes (#441):
+ * - `withdraw_many` and `create_streams_batch` both live on the
+ *   stream-admin contract (`contracts/stream-admin/src/lib.rs`).
  * - Registry codes: WithdrawBatchEmpty = 96, WithdrawBatchTooLarge = 97, WithdrawDuplicateStreamIds = 98
  */
 export const CONTRACT_BATCH_REGISTRY = {
@@ -282,9 +283,12 @@ export async function checkContractBatchSupport(
   }
 
   const contractId =
-    opts.contractId ?? process.env.NEXT_PUBLIC_STREAMING_CONTRACT_ID;
+    opts.contractId ??
+    process.env.NEXT_PUBLIC_STREAM_ADMIN_CONTRACT_ID;
 
-  // If a live contract ID is available, try the `withdraw_many` entrypoint via simulation
+  // If a live admin contract ID is available, try the `withdraw_many`
+  // entrypoint via simulation. `withdraw_many` lives on the stream-admin
+  // contract (#441), not the core contract.
   if (contractId) {
     try {
       const { Account, Address, Contract, nativeToScVal, Networks, rpc, xdr } =
@@ -361,8 +365,8 @@ export async function checkContractBatchSupport(
   }
 
   // Check contract spec:
-  // The current contract spec implements `withdraw_many` (lib.rs:1462)
-  // and `create_streams_batch` (lib.rs:1097).
+  // The stream-admin contract implements both `withdraw_many` and
+  // `create_streams_batch`.
   return Boolean(
     CONTRACT_BATCH_REGISTRY.WITHDRAW_MANY &&
       CONTRACT_BATCH_REGISTRY.CREATE_STREAMS_BATCH

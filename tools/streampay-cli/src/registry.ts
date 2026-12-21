@@ -23,11 +23,13 @@ export interface CommandSpec {
   readonly subcommands?: readonly CommandSpec[];
   /** Allowed values for a single positional argument (`completion bash`). */
   readonly positional?: { readonly name: string; readonly values: readonly string[] };
+  /** Hidden/deprecated commands are excluded from completions and man pages. */
+  readonly hidden?: boolean;
 }
 
 export const NETWORKS = ["testnet", "mainnet"] as const;
 export const SIGNER_MODES = ["env", "file", "ledger"] as const;
-export const COMPLETION_SHELLS = ["bash", "zsh", "fish"] as const;
+export const COMPLETION_SHELLS = ["bash", "zsh", "fish", "powershell"] as const;
 
 export const GLOBAL_OPTIONS: readonly OptionSpec[] = [
   { name: "contract", kind: "value", description: "StreamPay contract id" },
@@ -41,6 +43,11 @@ export const GLOBAL_OPTIONS: readonly OptionSpec[] = [
   { name: "password-env", kind: "value", description: "Env var holding the key file password" },
   { name: "dry-run", kind: "flag", description: "Simulate, report footprint and do not submit" },
   { name: "signed-xdr", kind: "file", description: "Submit a ledger-signed transaction XDR file" },
+  { name: "profile", kind: "value", description: "Use a named profile from the config file" },
+  { name: "config", kind: "file", description: "Config file path (default: platform config dir)" },
+  { name: "idempotency-key", kind: "value", description: "Idempotency key for a write command (auto-generated when absent)" },
+  { name: "idempotency-journal", kind: "file", description: "Idempotency journal path (default: state dir idempotency.json)" },
+  { name: "idempotency-allow-expired", kind: "flag", description: "Reuse an idempotency key past its dedupe window (only after reconciling)" },
   { name: "json", kind: "flag", description: "Emit JSON schema v1" },
   { name: "help", kind: "flag", description: "Show usage" },
 ];
@@ -69,6 +76,14 @@ export const COMMANDS: readonly CommandSpec[] = [
   { name: "status", description: "Read and print one decoded stream snapshot", options: [STREAM_ID, WATCH, INTERVAL] },
   { name: "get", description: "Alias for status", options: [STREAM_ID, WATCH, INTERVAL] },
   {
+    name: "tui",
+    description: "Interactive dashboard of a recipient's streams (JSON Lines when not a TTY)",
+    options: [
+      { name: "recipient", kind: "value", description: "Recipient address (default: --source or the signing key)" },
+      INTERVAL,
+    ],
+  },
+  {
     name: "key",
     description: "Manage encrypted signer keys",
     options: [],
@@ -86,10 +101,46 @@ export const COMMANDS: readonly CommandSpec[] = [
     ],
   },
   {
+    name: "profile",
+    description: "Manage named network profiles (secrets are never stored)",
+    options: [],
+    subcommands: [
+      { name: "list", description: "List built-in and configured profiles", options: [] },
+      { name: "show", description: "Show one profile: `profile show <name>`", options: [] },
+      {
+        name: "set",
+        description: "Create or update a profile: `profile set <name> --network ... --contract ...`",
+        options: [{ name: "unset", kind: "value", description: "Comma-separated settings to remove from the profile" }],
+      },
+      { name: "remove", description: "Delete a profile: `profile remove <name>`", options: [] },
+      { name: "use", description: "Make a profile the default: `profile use <name>`", options: [] },
+      { name: "resolve", description: "Show each effective setting and where it came from", options: [] },
+    ],
+  },
+  {
     name: "completion",
     description: "Print a shell completion script",
     options: [],
     positional: { name: "shell", values: COMPLETION_SHELLS },
+  },
+  {
+    name: "batch",
+    description: "Execute a batch manifest offline (dry-run preview unless --confirm yes)",
+    options: [
+      { name: "manifest", kind: "file", description: "Batch manifest file (JSON)" },
+      { name: "confirm", kind: "value", description: "Confirm execution: --confirm yes executes, otherwise prints a dry-run preview" },
+      { name: "checkpoint", kind: "file", description: "Checkpoint file for resumable batch execution" },
+    ],
+  },
+  {
+    name: "abi",
+    description: "Explore a contract spec offline",
+    options: [
+      { name: "spec", kind: "file", description: "Contract spec JSON file" },
+      { name: "kind", kind: "enum", values: ["function", "error", "event"], description: "Surface kind to show" },
+      { name: "name", kind: "value", description: "Filter surface entries by name" },
+      { name: "diff", kind: "file", description: "Second contract spec JSON file to diff against" },
+    ],
   },
   { name: "help", description: "Show usage", options: [] },
 ];
@@ -99,6 +150,9 @@ export const TRANSACTION_COMMANDS: readonly string[] = ["create", "withdraw", "c
 
 /** Read-only commands: one decoded `get_stream` snapshot, optionally watched. */
 export const READ_COMMANDS: readonly string[] = ["status", "get"];
+
+/** The interactive dashboard: reads like a read command, may submit only after confirmation. */
+export const TUI_COMMAND = "tui";
 
 function allCommandSpecs(commands: readonly CommandSpec[] = COMMANDS): CommandSpec[] {
   return commands.flatMap((command) => [command, ...allCommandSpecs(command.subcommands ?? [])]);
@@ -118,8 +172,12 @@ export function booleanFlags(): Set<string> {
   return new Set(allOptions().filter((option) => option.kind === "flag").map((option) => `--${option.name}`));
 }
 
+export function visibleCommands(commands: readonly CommandSpec[] = COMMANDS): CommandSpec[] {
+  return commands.filter((command) => !command.hidden).map((command) => command.subcommands ? { ...command, subcommands: visibleCommands(command.subcommands) } : command);
+}
+
 export function commandNames(): string[] {
-  return COMMANDS.map((command) => command.name);
+  return visibleCommands().map((command) => command.name);
 }
 
 export function findCommand(name: string): CommandSpec | undefined {

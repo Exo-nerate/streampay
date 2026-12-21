@@ -10,6 +10,254 @@ interface: they are only ever appended to, never renumbered or reused.
 ## [Unreleased]
 
 ### Added
+- Sanctions-screening integration hooks (#804): optional, disabled-by-default
+  bring-your-own-provider screening at stream creation via an operator
+  proxy; only public addresses are sent, results are session-only, and
+  provider failures follow an explicit fail-closed (default) or warn-only
+  mode. StreamPay performs no KYC and makes no sanctions determination.
+  See `docs/SCREENING.md`.
+- SEP-10 web authentication client (#770): fail-closed challenge
+  verification before signing, memory-only JWT with single-flight refresh,
+  typed errors, and no raw secret-key handling.
+- Reproducible periodic regulatory activity reports (#806): deterministic
+  indexer report bundle with manifest, coverage gaps, per-asset totals, and
+  reconciliation status. See `docs/REGULATORY_REPORTS.md`.
+- FX rate-lock windows (#798): expiry-safe claim-planning state machine
+  with anchor-provided expiry, re-quote diff confirmation, and explicit
+  copy that any rate lock is the anchor's, not StreamPay's. See
+  `docs/FX_RATE_LOCK.md`.
+- Payroll run lifecycle (#779): draft → validated → approved → executing →
+  completed/partially-failed with guarded transitions, line-level validation
+  reusing `lib/stream-validation.ts` and `lib/batch.ts`, per-asset bigint
+  totals, chunked idempotent execution with per-line outcomes and resume that
+  never double-pays, conflict-safe claims, retry-failed-only, CSV/JSON run
+  report export and a run detail component. Frontend-storage persistence with
+  privacy/visibility trade-offs documented in `docs/PAYROLL_RUNS.md`.
+- Client-side idempotency keys for write paths (#821): Rust and Python SDK
+  writes and `streampay-cli` write commands accept optional idempotency keys
+  (auto-generated when absent), journal the signed envelope before sending so
+  timeout/crash retries resume it byte-for-byte instead of duplicating,
+  replay same key + same parameters, raise a typed conflict for same key +
+  different parameters, and retry only taxonomy-retryable failures with
+  bounded backoff/jitter. CLI gains `--idempotency-key`,
+  `--idempotency-journal`, `--idempotency-allow-expired` and reports
+  `idempotency: {key, outcome, journal}` in `--json` output (schema v1,
+  additive). No on-chain registry; see `docs/IDEMPOTENCY.md`.
+- Payroll calendar with cutoffs, holidays, and run scheduling (#781):
+  off-chain/frontend only, no contract change. Calendars carry frequency
+  (weekly/biweekly/monthly/custom), anchor date, an explicit IANA timezone
+  (cutoffs never follow the browser zone), a business-day submission cutoff,
+  an operator-maintained holiday list, and preceding/following adjustment.
+  The pure period engine (`frontend/lib/payroll-calendar.ts`) computes period
+  bounds, cutoff and pay instants deterministically across DST, month-end
+  clamp, and leap years; automation generates draft runs from the roster at
+  cutoff-minus-lead, reminds before the cutoff, and escalates a missed cutoff
+  without approval. Approved drafts map to one-shot scheduled-intent
+  parameters per period; scheduled-intent behaviour is unchanged. UI in the
+  payroll planning panel with period list and month view. See
+  `docs/PAYROLL_CALENDAR.md`.
+- Indexer cohort analytics (#826): week/month first-activity cohorts for
+  senders, recipients and streams, folded from the same journal as the
+  materialized cash-flow views. Adds cohort retention matrices, lifecycle
+  funnels, exact `BigInt` median time-to-first-claim and completion/cancellation
+  rates through `/api/analytics/cohorts/retention` and
+  `/api/analytics/cohorts/funnel`, with stable CSV/JSON export, partial-period
+  censoring, small-cohort suppression (`ANALYTICS_COHORT_MIN_SIZE`), and
+  rebuild/reorg parity. See `docs/ANALYTICS.md`.
+- Frontend: multi-transaction claim-all progress and resume UX (#839). The
+  dashboard plans the recipient index into `withdraw_many` chunks of at most 20
+  streams, shows a pre-flight summary (streams, transactions, estimated
+  claimable per asset) with explicit confirmation before the first signature,
+  tracks each chunk (pending, signing, submitted, confirmed, failed) with
+  settled/skipped counts, lists per-stream skipped reasons mapped from
+  `StreamError` codes and tags retryable ones. A rejected signature, RPC error,
+  reload or wallet disconnect/account switch pauses the run; resuming continues
+  from the failed chunk without resubmitting confirmed chunks. All new strings
+  are in the English, German and Spanish catalogs.
+- Indexer: GraphQL subscriptions for stream lifecycle events (#894).
+  `GET /graphql/subscribe` serves persisted `StreamLifecycle` /
+  `AddressLifecycle` subscriptions over SSE (created, withdrawn, topped up,
+  cancelled, completed), ordered and at-least-once with a dedupe/resume id,
+  heartbeat, bounded per-subscriber buffers with a slow-consumer disconnect,
+  per-tenant caps, and the setup cost charged once. Events come from the
+  existing outbox journal; no contract changes. See
+  `docs/GRAPHQL_SUBSCRIPTIONS.md`.
+- Slack and Discord payroll alert apps (#812): shared alert formatter
+  (truncated addresses, opt-in amounts, bounded batch summaries), per-channel
+  routing with event/sender/recipient filters, outbox-idempotency dedupe,
+  encrypted workspace credentials and uninstall revocation, signed Slack
+  (`v0` HMAC + timestamp window) and Discord (Ed25519) interaction handlers
+  with replay rejection, read-only scoped slash commands, sliding-window rate
+  limits, platform failure handling (429 backoff, deleted channel disable,
+  token revocation), manifests and docs in `docs/INTEGRATIONS_CHAT.md`. Wired
+  into the indexer: real Slack/Discord HTTP clients (`chat/clients.ts`), OAuth
+  install/callback, uninstall, signed interaction and channel-route management
+  routes (`chat/api.ts`), and live stream-event alert delivery from `run()`;
+  platform callbacks are allow-listed from API-key enforcement while workspace
+  tokens stay server-side.
+- Public status and uptime API (#814): per-component states, indexer lag /
+  last-processed metrics, aggregate webhook health, overall roll-up, ETag +
+  cache headers and rate limiting, 24h/7d/90d uptime from recorded probes with
+  documented methodology, incident and maintenance admin handlers with a
+  90-day public timeline, email/webhook subscriptions with confirm/unsubscribe,
+  ordered queued notifications deduped on incident-update id with signed
+  webhooks, configurable thresholds, last-known stale handling, no-JS status
+  page (`frontend/app/status/page.tsx`) and docs in `docs/STATUS.md`.
+- Status API wired into the running indexer: `registerStatusRoutes` is mounted
+  from `createApp`, `run()` builds the store collector and production notifier,
+  flushes the notification queue on a timer and stops it on shutdown.
+
+### Security
+- Status subscriptions no longer return the confirm/unsubscribe tokens to the
+  caller. The tokens go only to the target address (email or signed webhook),
+  so an unauthenticated caller cannot confirm or remove someone else's status
+  subscription. With no delivery channel the request returns 503 and no token.
+- CI: `stream-admin` Wasm size gate (#833). `scripts/wasm-size-gate.mjs`
+  measures both deployed Wasms in one size/budget/headroom table, fails when
+  either artifact is missing or over budget, and enforces the 104 KB
+  (106,496 B) admin budget alongside the unchanged 127 KB core gate;
+  `.github/workflows/ci.yml` wires the admin build and gate. Rationale and
+  re-baseline steps are in `docs/WASM_SIZE.md`.
+- Java SDK (`sdks/java/`, #817): Java 17 baseline (no preview features), built
+  with a system Gradle 8.10.2 (no checked-in wrapper binary) and zero
+  third-party runtime dependencies. `emit_java.py`
+  generates typed model records, enums, union cases, event records, spec
+  metadata, the shared error catalog and core/admin operation classes under
+  the existing freshness gate. `StreamPayClient` covers core and
+  `StreamAdminClient` covers admin; read paths have `CompletableFuture`
+  variants. `i128`/`u128`/`u64` amounts use `BigInteger`; configurable
+  timeouts and retry backoff with `Retry-After`; typed `StreamPayException`
+  matches `sdks/spec/error-taxonomy.json`; unknown codes, event topics and
+  enum tags are forward-compatible; header/secret values never appear in
+  strings or errors. Shared conformance vectors run in Java tests and the
+  cross-SDK orchestrator; the README quickstart compiles and runs against
+  fixtures in CI. No Maven Central publishing (documented maintainer path).
+- Go SDK (#815): generated `sdks/go` client from `sdks/spec/streampay.spec.json`
+  via `sdks/generator/emit_go.py`, covering core and admin contracts with
+  contract-id routing, typed request/response structs, `*big.Int` i128 amounts,
+  typed/forward-compatible contract errors, dependency-free XDR runtime, shared
+  vector conformance tests, generator tests, CI gate and README/parity docs.
+- Reference K-of-N multisig, `contracts/multisig` (`streampay-multisig`) (#50):
+  an ed25519 custom account (`__check_auth`) plus an on-chain
+  propose / approve / revoke / execute flow with per-function thresholds (e.g.
+  a 1-of-N `cancel_stream`), config epochs that invalidate in-flight proposals,
+  and domain-separated proposal signatures. Integration tests drive the
+  unmodified streaming contract with real authorization: a 2-of-3 multisig
+  creates and tops up a stream, one signer cancels, and a multisig recipient
+  withdraws. The create form accepts a contract (`C…`) recipient and shows a
+  multisig's signer requirements. Design, fees and security notes in
+  `docs/MULTISIG.md`. The streaming contract's auth logic is unchanged.
+- Frontend: the stream detail page's "Available now" figure ticks every
+  second between the 15 s chain reads (#39). The counter evaluates a BigInt
+  mirror of the contract's accrual math (`elapsed_seconds_at`, `streamed_at`,
+  rate segments, `withdrawn`, cancel) at the ledger second recovered from the
+  confirmed `available` read, and freezes at the confirmed value when the
+  stream is ended, cancelled, paused or otherwise not reproducible locally.
+  Honors `prefers-reduced-motion`. Detail refreshes now also read
+  `rate_segments`.
+- Frontend: consent-gated real-user monitoring of Core Web Vitals (LCP, INP, CLS)
+  per route, with sampling, rate limits, a remote kill switch, boundary
+  redaction, a field dashboard at `/rum`, and a lab budget gate
+  (`npm run rum:gate`) that fails on regression. See `docs/RUM.md`.
+- Frontend: stream comparison workbench at `/compare`. Overlays accrual curves,
+  exhaustion forecast and fee estimates for up to 5 streams or hypothetical
+  parameter sets, simulated client-side with a shareable parameter URL.
+- Payout routing (#80): new `contracts/payout-router` contract lets a stream recipient bind an alternate payout address with a 24 hour propose/confirm delay, plugged into the existing Withdraw hook. Events `PayoutBound`, `PayoutActive`, `PayoutCleared`. The streaming contract is unchanged (its Wasm is byte-identical with and without this change). See `docs/PAYOUT_ROUTING.md`.
+- TypeScript SDK: opt-in submit retry policy (#497). `retry` on
+  `StreamPayClient` adds bounded exponential backoff with full jitter for
+  transient RPC failures. Retries resend the same signed envelope, using its
+  hash as the idempotency key. Ambiguous timeouts are never resubmitted and
+  report `StreamPayError.transactionHash`. Retries are off by default.
+- `streampay-state verify --format json` (#522): a versioned, machine-readable
+  verify report with a published JSON Schema (`tools/streampay-state/json-schema-v1.json`,
+  draft 2020-12; additive-only within v1), per-violation `check` identifiers and
+  a field reference in `tools/streampay-state/README.md`. The default text
+  output and exit codes are unchanged. Tests validate every report emitted for
+  the new snapshot fixtures against the schema. `jsonschema` is a dev-dependency.
+- `streampay-state diff --a <file> --b <file>` (#521): deterministic comparison
+  of two state snapshots, reporting added / removed / changed records per key
+  family with field-level deltas, as a human summary or a JSON report
+  (`--format json`). Exit codes: 0 identical, 1 differences, 2 error (nothing is
+  written to stdout on error). Export provenance (`exported_at`, `rpc_url`,
+  `latest_ledger`) is reported but ignored unless `--include-provenance`.
+  Documented in `tools/streampay-state/DIFF.md`.
+- `docs/WAVE_CONTRIBUTORS.md`: contributor guide for Drips Wave issues (claim,
+  branch/PR conventions, CI job to local command map, review and resolution),
+  cross-linked from the README and CONTRIBUTING.
+- CLI network profiles (#520): `streampay profile set|list|show|remove|use|resolve`
+  and `--profile` / `--config`. Named profiles (built-in `testnet` and `mainnet`
+  plus your own, e.g. a sandbox RPC) store network, RPC, contract and signer
+  settings in a config file (`$XDG_CONFIG_HOME/streampay/config.json`, or
+  `%APPDATA%\streampay\config.json` on Windows). Precedence is flag > profile >
+  default; `profile resolve` shows where each setting comes from. Secret material
+  is never stored: only environment-variable names and key-file paths are
+  accepted, and anything that looks like a key is rejected on save and on load.
+  Invalid, unknown or contract-less profiles fail with exit code 2 before any RPC
+  call. Existing invocations are unchanged.
+- Incremental materialized analytics views with a staleness SLO (#581): the
+  indexer folds its transactional outbox into per-address, per-asset,
+  event-time accrual and rate-ladder views in bounded, crash-safe transactions.
+  Decimal `TEXT` plus `BigInt` accumulation preserves Soroban `i128` amounts;
+  shared fold logic keeps incremental refresh and atomic whole-journal rebuild
+  in parity. Every view publishes ledger/sequence watermarks, event-time
+  staleness and consistency lag, while freshness-gated reads wait or answer
+  `503 stale_view`. Reorg retractions invalidate reads until recovery, forecasts
+  integrate exact effective-time rate changes without scanning streams, and
+  metrics expose no addresses, tokens, stream identifiers or amounts.
+  Analytics-enabled startup requires `START_LEDGER` before the contract's first
+  event; existing databases without complete event history fail closed pending a
+  fresh reindex. Atomic batch creation now publishes per-stream facts, late
+  scheduled execution backfills its original window, and production API bearer
+  authentication plus trusted-proxy-aware mutation throttling are supported.
+  Includes parity, idempotency, rollback, recovery, throughput-budget,
+  privacy and HTTP tests;
+  design in [`docs/ANALYTICS.md`](docs/ANALYTICS.md), triage in RUNBOOK §10,
+  alert rules and a Grafana row.
+- Reconciler continuous state audit with verifiable divergence proofs (#586):
+  the on-chain read and the indexer's own projection are merkleized with one
+  canonical record encoding, so both sides publish comparable roots for the same
+  ledger. A divergence is not an assertion any more — it is an
+  inclusion/exclusion proof naming the offending record, and rounding noise is
+  separated from real faults by re-deriving the verdict from the quantized roots
+  instead of trusting the auditor's own classification. `reconciler/verify.js`
+  recomputes every root and check from published artifacts alone, and a
+  deliberately divergent publication is committed under `reconciler/testdata` so
+  CI re-derives it on every PR (`npm run verify:published`). The reconciler is
+  now strict TypeScript (`npm run build && npm test` in `reconciler/`); the old
+  `.js` sources are gone.
+- Multi-tenant webhook subscription registry (#585): one shared indexer can now
+  serve many integrators without one of them being able to read, replay or
+  exhaust another's deliveries. Subscriptions are gated by a tenant key
+  (`x-streampay-webhook-key`) and scoped to a stable principal; another tenant's
+  endpoint id answers `404`, never `403`, so the API cannot enumerate subscribers.
+  Signing secrets are sealed with AES-256-GCM at rest, disclosed exactly once at
+  registration, and every read path carries only a fingerprint;
+  `POST /api/webhooks/endpoints/:id/rotate-secret` keeps the outgoing key
+  verifying for an overlap window. Per-tenant quotas bound the backlog anyone
+  tenant can create for the shared dispatcher, and delivery is measured per
+  tenant against `WEBHOOK_SLA_MS` with a minimum-sample guard, so one slow
+  subscriber is an account conversation rather than a fleet page. With no
+  `WEBHOOK_TENANT_KEYS` configured the routes keep their historical
+  single-tenant behaviour and the registry-only ones answer `503`.
+- Heuristic anomaly detection on stream patterns (#582): the indexer evaluates
+  a versioned rule catalog (`burst_creation`, `dust_spam`, `circular_flow`,
+  `create_cancel_churn`) over the events it ingests, in event time, and records
+  each hit as a detection that cites the ledger range it was derived from.
+  Detections are re-derivable: `POST /api/anomaly/detections/:id/replay`
+  re-computes the claim from its own citation under the thresholds recorded on
+  the detection and answers `verified` or a precise reason
+  (`citation_incomplete`, `range_too_large`, `rule_version_unavailable`,
+  `not_reproduced`), so an alert can be defended long after the window moved on.
+  Rules run in `shadow` until an operator's reviews clear a false-positive
+  budget — shadow detections are recorded and replayable but page nobody, and
+  promotion is refused with machine-readable reasons until the evidence exists.
+  Incidents dedup with a flap window and opt-in re-notification, alerts route
+  through log/webhook sinks with evidence redacted at the boundary (8-character
+  address prefixes, no amounts), and a false-positive review suppresses that
+  subject for a TTL rather than arguing with it forever. Rules, thresholds and
+  suppression are per tenant over the webhook registry's credentials. Design:
+  [`docs/ANOMALY.md`](docs/ANOMALY.md); triage: RUNBOOK §8; metrics, alert rules
+  and a Grafana row ship with it.
 - CLI shell completions (#518): `streampay completion <bash|zsh|fish>` prints a
   static completion script generated from the CLI's command registry
   (`tools/streampay-cli/src/registry.ts`), which the argument parser and
@@ -473,6 +721,20 @@ interface: they are only ever appended to, never renumbered or reused.
   commands (CONTRIBUTING and the PR template name them).
 
 ### Fixed
+- The `EventName` enum in `indexer/src/grpc/events.proto` listed 62 of the
+  registry's 77 event keys, so the proto/registry freshness gate failed. The 15
+  missing keys are appended as 63..77, so the original 1..62 keep their
+  numbers. The gate now checks set equality plus unique, dense numbering and
+  pins the appended numbers instead of demanding alphabetical order. The key
+  travels on the wire as a string, so no client sees a renumbered value.
+- Stale indexer test expectations that failed on `main`: the analytics HTTP
+  test now counts `VIEW_NAMES` instead of a hard-coded 4; the ingest sequencer
+  interior-backfill test states the real residual sizes (3 + 3); the
+  privacy-redaction matrix seeds `stream_refund_target_changed`, parses the
+  GraphQL `payload` string and pins `withdrawn = 500` after a cancel; the RPC
+  ejection test starts the manager and triggers the health check so the second
+  failure lands. A store test pins that a withdrawal plus a cancel totals 500,
+  never a double count.
 - Error-catalog pages linked their "Regression / Coverage Probe" to test function
   names that do not exist (`error_surface_test.rs::stream_not_found` and ~50
   others), so auditors followed dead links and the docs lint warned on every CI
@@ -499,6 +761,18 @@ interface: they are only ever appended to, never renumbered or reused.
   Both patches are in-range, so `cargo update -p` for each is a four-line lock
   re-resolve — no crate added, no other crate moved, and no `deny.toml` ignore
   entry needed.
+
+### Fixed
+- Integration merge repair (contracts/SDKs/docs): Java SDK emitter and runtime
+  now support contract tuple returns (`Tuple2`/`Tuple3`/`Tuple4`, e.g.
+  `settle_swap`, `resolve_template_mapping`) and all generated SDKs were
+  regenerated from the current spec; the conformance-vector builder's
+  lifecycle sequences compile again and the lifecycle vectors were rebuilt;
+  duplicated whitepaper claim rows (C31–C41, C69) collapsed to one verified
+  row each; the yield-bearing-streams ADR renumbered 0001 → 0013 with
+  Consequences/Alternatives sections. The checked-in
+  `gradle-wrapper.jar` binary was removed: the Java SDK builds with a system
+  Gradle 8.10.2 (checksum-verification note in `sdks/java/README.md`).
 
 ## [0.3.0] - 2026-10-04
 

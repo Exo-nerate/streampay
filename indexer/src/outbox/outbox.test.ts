@@ -192,9 +192,11 @@ describe("outbox: transactional ingestion", () => {
   it("journal carries the per-event ledger cursor for reorg retraction", () => {
     const store = new StreamStore(":memory:");
     try {
-      store.ingest(decodedEvent("ev-1", 10));
+      store.ingest({ ...decodedEvent("ev-1", 10), txHash: "tx-hash-1" });
       const row = store.outbox.replayEvents("1", 0, 10);
       assert.equal(row.events[0].ledger_cursor, "cursor-10-ev-1");
+      assert.equal(row.events[0].ledger_closed_at, "2026-01-01T00:00:00.000Z");
+      assert.equal(row.events[0].tx_hash, "tx-hash-1");
     } finally {
       store.close();
     }
@@ -235,6 +237,31 @@ describe("outbox dispatcher: delivery, retry, dead-letter", () => {
       assert.equal(stats.depth.delivered, 3);
       assert.equal(stats.depth.pending, 0);
       assert.equal(metrics.render(stats).includes('streampay_outbox_dispatch_total{outcome="delivered"} 3'), true);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("breaks dispatch outcomes down by destination host (additive, non-breaking)", async () => {
+    const store = new StreamStore(":memory:");
+    try {
+      const delivered: string[] = [];
+      store.outbox.createConsumer({ id: "push-a", kind: "push", url: "https://Hooks.Example.COM/v1/notify" });
+      store.ingestPage([decodedEvent("ev-1", 10), decodedEvent("ev-2", 11)], "c", 12);
+      const metrics = new OutboxMetrics();
+      const dispatcher = new OutboxDispatcher(store.outbox, recordingTransport(delivered), metrics, {
+        tickMs: 1000,
+        batchSize: 50,
+      });
+      await dispatcher.drainAll();
+      const body = metrics.render(store.outbox.stats());
+      // New per-destination counter, host lowercased from the URL.
+      assert.equal(
+        body.includes('streampay_outbox_delivery_total{destination="hooks.example.com",outcome="delivered"} 2'),
+        true
+      );
+      // The pre-existing unlabelled aggregate is untouched.
+      assert.equal(body.includes('streampay_outbox_dispatch_total{outcome="delivered"} 2'), true);
     } finally {
       store.close();
     }

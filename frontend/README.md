@@ -21,6 +21,7 @@ budget they set, with a hard deadline fallback. See
 | `/stream/[id]` | Stream detail: progress bar, live `available` poll (15 s), withdraw form with over-withdrawal guard, **Withdraw max** (`withdraw_max`), cancel, and the fee-aware claim scheduler panel (recipients only). Read-only-safe without a wallet; contract errors decode to `StreamError` names |
 | `/` | Connect, single and CSV batch creation forms (asset selector: **native XLM** or an entered token contract id), stream list with per-row actions and a **Discover on-chain** button (scans the contract's `recipient_streams` / `sender_streams` indexes for your address) |
 | `/stream/[id]` | Stream detail: progress bar, live `available` poll (15 s) with on-demand refetch, dedicated withdrawal panel with auto-prefilled accrued balance, client-side over-withdrawal guard, **Withdraw max** (`withdraw_max`), cancel. Read-only-safe without a wallet; contract errors decode to human-readable `StreamError` names |
+| `/settings/notifications` | Configure notification channels and claimable-balance thresholds |
 | `GET /accrual/[id]` | Computed accrual curve time-series API (`?from&to&step`) with ETag/304 caching, honest staleness headers, and shared RPC rate budgets |
 | `/docs` | Public interactive API documentation page (Swagger UI) rendering OpenAPI 3.1 spec |
 
@@ -52,6 +53,13 @@ Pick an asset on the create form:
   `NEXT_PUBLIC_NATIVE_XLM_CONTRACT_ID` for other networks.
 - **Token contract (USDC-style)** — the asset's `C…` SAC id, e.g. a custom
   testnet asset.
+
+Claimable-balance threshold rules are stored at
+`STREAMPAY_NOTIFICATION_RULES_PATH` (default:
+`.streampay/claim-threshold-rules.json`) and need persistent storage across
+deployments. The evaluator runs in the Node.js process every minute; set
+`STREAMPAY_APP_URL` to the public site URL for claim links. The file-backed
+store is intended for a single application instance.
 
 For a one-command deployed contract + demo stream, see
 [`../docs/DEMO.md`](../docs/DEMO.md).
@@ -108,3 +116,25 @@ means the UI changed. How to write a story, update baselines and read a failure:
   Freighter is on a different network it raises a dismissible warning with the
   fix, instead of the mismatch surfacing later as a signing error
   (`lib/network.ts`, `components/NetworkBadge.tsx`).
+- **Personal template library** — per-wallet, per-network `localStorage` shortlist of pinned favourite and recent stream templates (`lib/templates/personal-library.ts`, `components/PersonalTemplateLibrary.tsx`), reachable from both the stream creation form and `/settings`. Only template identity (`templateId`, `version`, `token`, timestamp, favourite flag) is stored locally, and entries flag when a newer approved version exists on-chain.
+
+
+## Transaction history CSV export
+
+The stream detail timeline filters the currently loaded stream history by event type, UTC date range, stream ID, counterparty, token contract, and connected-wallet direction. Filters are stored in the page query string. CSV export includes the complete filtered result, not only the visible pagination page.
+
+The CSV columns are stable and ordered as follows:
+
+| Column | Meaning |
+|---|---|
+| `timestamp_utc` | Indexer ledger close timestamp in UTC (ISO 8601). |
+| `ledger` | Ledger sequence, blank when unavailable. |
+| `transaction_hash` | Transaction hash, blank when unavailable. |
+| `stream_id` | Stream identifier. |
+| `type` | Raw indexer event type. |
+| `counterparty` | Other stream party relative to the connected wallet; event actor is used when the wallet is neither party. |
+| `token_contract` | Token contract/address; unknown assets are never assigned a guessed symbol. |
+| `amount_token_units` | Exact decimal token amount when asset decimals are known; blank when unknown. |
+| `amount_smallest_units` | Exact integer amount from the event payload; never converted through JavaScript floating point. |
+
+Date boundaries are UTC: the start date is inclusive from 00:00:00.000 UTC and the end date is inclusive through 23:59:59.999 UTC. CSV cells are quoted, embedded quotes are doubled, and text beginning with spreadsheet formula characters is prefixed to prevent formula injection. If the indexer cannot verify the end of pagination or only a contract snapshot is available, the export starts with a warning row indicating that the history may be incomplete. A zero-row export still contains the column header.

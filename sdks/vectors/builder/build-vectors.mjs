@@ -78,10 +78,25 @@ const SNAPSHOT_DIR = join(
 const signer = Keypair.fromRawEd25519Seed(Buffer.alloc(32, 7));
 
 const toScVal = (type, value) => {
+  if (typeof type === "object" && type !== null) {
+    if ("option" in type) return nativeToScVal(value);
+    if ("vec" in type) {
+      return nativeToScVal(
+        value.map((item) => BigInt(item)),
+        { type: type.vec }
+      );
+    }
+  }
   if (type === "address") {
     return nativeToScVal(new Address(value), { type: "address" });
   }
   if (type === "bool") return nativeToScVal(Boolean(value));
+  if (type === "vec:u64") {
+    return nativeToScVal(value.map((item) => BigInt(item)), { type: "u64" });
+  }
+  if (type.startsWith("option:")) {
+    return nativeToScVal(value);
+  }
   return nativeToScVal(BigInt(value), { type });
 };
 
@@ -162,11 +177,21 @@ const canonicalOf = (node, type) => {
 const loadSnapshot = (snapshotFile, dir = SNAPSHOT_DIR) =>
   JSON.parse(readFileSync(join(dir, snapshotFile), "utf8"));
 
-/** The `Stream` struct stored for `streamId` in a snapshot's ledger. */
+const mapOf = (node) =>
+  Object.fromEntries(node.map.map(({ key, val }) => [key.symbol, val]));
+
+/** The `Stream` struct stored for `streamId` in a snapshot's ledger.
+ *
+ * The contract is only a filter when the caller knows it (the schedule
+ * scenarios pass the intent's contract). Otherwise the entry is located by
+ * its storage key alone: the test harness deploys the core contract under a
+ * different id per test file since the split, so no single id fits every
+ * snapshot. Exactly one match is required either way.
+ */
 const loadStoredStream = (
   snapshotFile,
   streamId,
-  { dir = SNAPSHOT_DIR, contract = CONTRACT_ID } = {}
+  { dir = SNAPSHOT_DIR, contract } = {}
 ) => {
   const snapshot = loadSnapshot(snapshotFile, dir);
   const matches = snapshot.ledger.ledger_entries
@@ -174,7 +199,7 @@ const loadStoredStream = (
     .filter(
       (data) =>
         data &&
-        data.contract === contract &&
+        (contract === undefined || data.contract === contract) &&
         data.key?.vec?.[0]?.symbol === "Stream" &&
         data.key.vec[1]?.u64 === streamId
     );
@@ -195,13 +220,13 @@ const loadStoredStream = (
 const loadEvent = (
   snapshotFile,
   eventName,
-  { dir = SNAPSHOT_DIR, contract = CONTRACT_ID } = {}
+  { dir = SNAPSHOT_DIR, contract } = {}
 ) => {
   const snapshot = loadSnapshot(snapshotFile, dir);
   const matches = snapshot.events.filter(
     (entry) =>
       (entry.event?.type === "contract" || entry.event?.type_ === "contract") &&
-      entry.event.contract_id === contract &&
+      (contract === undefined || entry.event.contract_id === contract) &&
       entry.event.body.v0.topics[0]?.symbol === eventName
   );
   if (matches.length !== 1) {
@@ -211,6 +236,43 @@ const loadEvent = (
   }
   return matches[0].event;
 };
+
+const loadContractEvents = (
+  snapshotFile,
+  eventNames,
+  { dir = SNAPSHOT_DIR, contract } = {}
+) =>
+  loadSnapshot(snapshotFile, dir).events
+    .map((entry) => entry.event)
+    .filter(
+      (event) =>
+        (contract === undefined || event.contract_id === contract) &&
+        event.body.v0.topics[0]?.symbol &&
+        eventNames.includes(event.body.v0.topics[0].symbol)
+    );
+
+const contractEvent = (contract, topic, topicNodes, dataNodes) => ({
+  contract_id: contract,
+  type: "contract",
+  body: {
+    v0: {
+      topics: [{ symbol: topic }, ...topicNodes],
+      data: {
+        map: Object.entries(dataNodes)
+          .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+          .map(([key, val]) => ({ key: { symbol: key }, val })),
+      },
+    },
+  },
+});
+
+const withdrawEntryNode = (streamId, amount, code) => ({
+  map: [
+    { key: { symbol: "stream_id" }, val: { u64: String(streamId) } },
+    { key: { symbol: "amount" }, val: { i128: String(amount) } },
+    { key: { symbol: "code" }, val: { u32: code } },
+  ],
+});
 
 const eventToExpected = (event) => {
   const specEvent = spec.events.find(
@@ -246,7 +308,7 @@ const eventField = (event, name) => {
 const build = (scenario) => {
   const contract = scenario.contract ?? CONTRACT_ID;
   const event = scenario.event
-    ? loadEvent(scenario.snapshot, scenario.event, { dir: scenario.snapshotDir, contract })
+    ? loadEvent(scenario.snapshot, scenario.event, { dir: scenario.snapshotDir })
     : null;
   const args = scenario.args(event);
   const functionSpec = spec.functions.find((f) => f.name === scenario.function);
@@ -289,6 +351,18 @@ const build = (scenario) => {
       result,
       events: events.map(eventToExpected),
     },
+  };
+};
+
+/** One lifecycle step: a single-step scenario plus its state transition. */
+const buildStep = (scenario, stateBefore, stateAfter) => {
+  const vector = build(scenario);
+  return {
+    stateBefore,
+    transactionEnvelopeXdr: vector.transactionEnvelopeXdr,
+    resultXdr: vector.resultXdr,
+    eventsXdr: vector.eventsXdr,
+    expected: { stateBefore, ...vector.expected, stateAfter },
   };
 };
 
@@ -375,6 +449,104 @@ const scenarios = [
     args: () => ({ stream_id: "1" }),
     error: "StreamNotActive",
   },
+  (() => {
+    const snapshot = "withdraw_many_footprint_harness.1.json";
+    const ids = Array.from({ length: 20 }, (_, index) => index + 1);
+    const amount = "10000000000";
+    return {
+      name: "batch-withdraw-success",
+      provenance:
+        "withdraw_many_settles_20 fully vested streams in contracts/streaming-payments/test_snapshots/test/withdraw_many_footprint_harness.1.json: one Withdrawn event per stream, then BatchWithdrawSummary; returns one WithdrawEntry per id.",
+      snapshot,
+      event: null,
+      snapshotDir: SNAPSHOT_DIR,
+      function: "withdraw_many",
+      args: () => ({
+        recipient: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAITA4",
+        stream_ids: ids.map(String),
+        strict: false,
+      }),
+      events: () =>
+        loadContractEvents(snapshot, ["withdrawn", "batch_withdraw_summary"])
+          .filter((event) => event.body.v0.topics[0].symbol === "withdrawn" ||
+            event.body.v0.topics[0].symbol === "batch_withdraw_summary"),
+      resultScVal: () =>
+        scValXdr(
+          {
+            vec: ids.map((id) => withdrawEntryNode(id, amount, 0)),
+          },
+          StrKey
+        ),
+      result: ids.map((id) => ({
+        stream_id: String(id),
+        amount,
+        code: "0",
+      })),
+    };
+  })(),
+  (() => {
+    const snapshot = "withdraw_many_answers_carry_the_amount_or_the_stable_error_code.1.json";
+    return {
+      name: "batch-withdraw-partial",
+      provenance:
+        "withdraw_many_answers_carry_the_amount_or_the_stable_error_code.1.json plus withdraw_many_settles_eligible_streams_and_reports_the_rest.1.json: stream 1 paid, stream 2 is StreamNotActive, stream 99 is StreamNotFound; non-strict mode returns per-entry rows and the BatchWithdrawSummary.",
+      snapshot,
+      event: null,
+      snapshotDir: SNAPSHOT_DIR,
+      function: "withdraw_many",
+      args: () => ({
+        recipient: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAITA4",
+        stream_ids: ["1", "2", "99"],
+        strict: false,
+      }),
+      events: () =>
+        loadContractEvents(snapshot, ["withdrawn", "batch_withdraw_summary"]),
+      resultScVal: () =>
+        scValXdr(
+          {
+            vec: [
+              withdrawEntryNode(1, "10000000000", 0),
+              withdrawEntryNode(2, 0, errorCode("StreamNotActive")),
+              withdrawEntryNode(99, 0, errorCode("StreamNotFound")),
+            ],
+          },
+          StrKey
+        ),
+      result: [
+        { stream_id: "1", amount: "10000000000", code: "0" },
+        { stream_id: "2", amount: "0", code: String(errorCode("StreamNotActive")) },
+        { stream_id: "99", amount: "0", code: String(errorCode("StreamNotFound")) },
+      ],
+    };
+  })(),
+  {
+    name: "error-batch-withdraw-empty",
+    provenance:
+      "withdraw_many_bounds_the_batch_and_rejects_duplicates_upfront.1.json/test assertion: an empty stream_ids vector reverts with WithdrawBatchEmpty before any stream is read.",
+    snapshot: null,
+    event: null,
+    function: "withdraw_many",
+    args: () => ({
+      recipient: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAITA4",
+      stream_ids: [],
+      strict: false,
+    }),
+    error: "WithdrawBatchEmpty",
+  },
+  {
+    name: "error-batch-withdraw-unknown-strict",
+    provenance:
+      "withdraw_many strict/unknown-stream semantics from withdraw_many_settles_eligible_streams_and_reports_the_rest.1.json: strict=true turns StreamNotFound into a top-level revert, while non-strict mode returns it as a WithdrawEntry code.",
+    snapshot: null,
+    event: null,
+    function: "withdraw_many",
+    args: () => ({
+      recipient: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAITA4",
+      stream_ids: ["99"],
+      strict: true,
+    }),
+    error: "StreamNotFound",
+  },
   ...[
     ["get-stream-active", "create_stream_accepts_exact_capacity_boundary.1.json"],
     ["get-stream-cancelled", "cancel_before_start_refunds_everything_to_sender.1.json"],
@@ -409,9 +581,6 @@ const SCHEDULE_SNAPSHOT_DIR = join(
   "schedule_test"
 );
 const scheduleSnap = (name) => `${name}.1.json`;
-
-const mapOf = (node) =>
-  Object.fromEntries(node.map.map(({ key, val }) => [key.symbol, val]));
 
 /** The stored `Intent(1)` entry of a schedule snapshot. */
 const loadStoredIntent = (snapshotFile) => {
@@ -667,10 +836,222 @@ const scheduledScenarios = [
 ];
 scenarios.push(...scheduledScenarios);
 
+// ---------------------------------------------------------------------------
+// Pause / resume (contracts/streaming-payments/src/test.rs).
+//
+// The pause tests run under `Fixture::setup_quiet()`, so no snapshot records
+// a StreamPaused/StreamResumed event. The values below follow the timeline
+// `pause_freezes_accrual_and_resume_continues_from_the_frozen_point` asserts
+// (create 0..10 days, pause at 2 days, resume 3 days later, window shifts by
+// the paused length) applied to a stored Active stream with that exact
+// window, and the events are rebuilt from those values the same way the
+// scheduled-intent events above are. Pausing only writes the separate
+// paused-at marker: the stored Stream (and so the get_stream read) is
+// unchanged until resume shifts start_time/end_time.
+// ---------------------------------------------------------------------------
+const pauseResumeScenarios = (() => {
+  const snapshot = "elapsed_after_end_returns_full_duration.1.json";
+  const stored = loadStoredStream(snapshot, "1");
+  const fields = mapOf(stored);
+  const DAY = 86400n;
+  const start = BigInt(fields.start_time.u64);
+  const end = BigInt(fields.end_time.u64);
+  if (fields.status.vec[0].symbol !== "Active" || end - start !== 10n * DAY) {
+    throw new Error(`${snapshot}: expected an Active stream over a 10 day window`);
+  }
+  const sender = fields.sender.address;
+  const pausedAt = start + 2n * DAY;
+  const shift = 3n * DAY;
+  const newStart = start + shift;
+  const newEnd = end + shift;
+  const provenance =
+    "pause_freezes_accrual_and_resume_continues_from_the_frozen_point timeline (pause at 2 days, resume 3 days later) applied to the stored Active Stream 1 in contracts/streaming-payments/test_snapshots/test/elapsed_after_end_returns_full_duration.1.json; the pause tests capture no snapshot, so the event is rebuilt from those values.";
+  const shifted = JSON.parse(JSON.stringify(stored));
+  for (const entry of shifted.map) {
+    if (entry.key.symbol === "start_time") entry.val = { u64: String(newStart) };
+    if (entry.key.symbol === "end_time") entry.val = { u64: String(newEnd) };
+  }
+  const pauseArgs = () => ({ caller: sender, stream_id: "1" });
+  return [
+    {
+      name: "pause-stream",
+      provenance,
+      snapshot,
+      event: null,
+      function: "pause_stream",
+      args: pauseArgs,
+      events: () => [
+        contractEvent(CONTRACT_ID, "stream_paused", [{ u64: "1" }], {
+          paused_at: { u64: String(pausedAt) },
+        }),
+      ],
+      resultScVal: VOID_RESULT,
+      result: null,
+    },
+    {
+      name: "resume-stream",
+      provenance,
+      snapshot,
+      event: null,
+      function: "resume_stream",
+      args: pauseArgs,
+      events: () => [
+        contractEvent(CONTRACT_ID, "stream_resumed", [{ u64: "1" }], {
+          new_end_time: { u64: String(newEnd) },
+        }),
+      ],
+      resultScVal: VOID_RESULT,
+      result: null,
+    },
+    {
+      name: "error-pause-not-active",
+      provenance:
+        "pause_stream against a cancelled stream; set_paused checks status before the pause marker, so the result is ScVal::Error(SCError::Contract(code)) with the StreamNotActive code from frontend/lib/errors.ts.",
+      snapshot: null,
+      event: null,
+      function: "pause_stream",
+      args: pauseArgs,
+      error: "StreamNotActive",
+    },
+    {
+      name: "error-pause-already-paused",
+      provenance:
+        "only_the_sender_pauses_and_double_transitions_are_rejected: a second pause_stream while the paused-at marker is set reverts with InvalidPauseTransition, code from frontend/lib/errors.ts.",
+      snapshot: null,
+      event: null,
+      function: "pause_stream",
+      args: pauseArgs,
+      error: "InvalidPauseTransition",
+    },
+    {
+      name: "error-resume-not-paused",
+      provenance:
+        "only_the_sender_pauses_and_double_transitions_are_rejected: resume_stream with no paused-at marker reverts with InvalidPauseTransition, code from frontend/lib/errors.ts.",
+      snapshot: null,
+      event: null,
+      function: "resume_stream",
+      args: pauseArgs,
+      error: "InvalidPauseTransition",
+    },
+    {
+      name: "get-stream-paused",
+      provenance:
+        "Stored Stream 1 from contracts/streaming-payments/test_snapshots/test/elapsed_after_end_returns_full_duration.1.json, read back while paused: pausing writes only the separate paused-at marker, so status stays Active and the window is unshifted.",
+      snapshot,
+      event: null,
+      function: "get_stream",
+      args: () => ({ stream_id: "1" }),
+      resultScVal: () => scValXdr(stored, StrKey),
+      result: canonicalOf(stored, "Stream"),
+    },
+    {
+      name: "get-stream-resumed",
+      provenance:
+        "The same stored Stream 1 after the resume above: start_time and end_time both shift by the 3 day paused length, so the 10 day window and rate are unchanged.",
+      snapshot,
+      event: null,
+      function: "get_stream",
+      args: () => ({ stream_id: "1" }),
+      resultScVal: () => scValXdr(shifted, StrKey),
+      result: canonicalOf(shifted, "Stream"),
+    },
+  ];
+})();
+scenarios.push(...pauseResumeScenarios);
+
+// Lifecycle sequences (#886): ordered steps over one intent, each step a
+// single-step scenario above (or a revert variant below), stating
+// preconditions and expected state/error per step. Error codes cite
+// contracts/stream-admin/src/lib.rs: execute checks Pending (19), expiry
+// now >= expires_at (21), due now < occurrence_due (20); cancel checks
+// Pending (19), sender (12), expiry (21), window now >= execute_after (22).
+const extraReverts = [
+  scheduleRevert({
+    name: "lifecycle-execute-expired-step",
+    snapshot: "execute_expired_intent_reverts_expired_auth_replay",
+    fn: "execute_scheduled",
+    error: "IntentExpired",
+    provenance: "schedule_test::execute_expired_intent_reverts_expired_auth_replay",
+    args: (f) => ({ intent_id: f.id.u64, keeper: KEEPER }),
+  }),
+  scheduleRevert({
+    name: "lifecycle-cancel-after-execute-step",
+    snapshot: "execute_creates_stream_and_pays_keeper",
+    fn: "cancel_scheduled",
+    error: "IntentNotPending",
+    provenance: "cancel after execute: status Executed is not Pending",
+    args: (f) => ({ sender: f.sender.address, intent_id: f.id.u64 }),
+  }),
+  scheduleRevert({
+    name: "lifecycle-non-owner-cancel-step",
+    snapshot: "cancel_requires_sender",
+    fn: "cancel_scheduled",
+    error: "NotAuthorized",
+    provenance: "schedule_test::cancel_requires_sender: recipient cannot cancel",
+    args: (f) => ({ sender: f.recipient.address, intent_id: f.id.u64 }),
+  }),
+];
+const byName = Object.fromEntries(
+  [...scenarios, ...extraReverts].map((scenario) => [scenario.name, scenario])
+);
+const sequence = (name, provenance, preconditions, steps) => {
+  const built = steps.map(([step, before, after]) => buildStep(byName[step], before, after));
+  return {
+    schema: "streampay-vector/v1",
+    name,
+    specFingerprint: fingerprint,
+    preconditions,
+    steps: built.map(({ expected, ...rest }) => rest),
+    expected: { preconditions, steps: built.map((step) => step.expected) },
+  };
+};
+const sequences = [
+  sequence("lifecycle-schedule-execute",
+    "schedule then execute at/after due and before expiry (due inclusive: now < due reverts, now == due executes)",
+    ["no intent 1", "ledger time reaches execute_after and stays before expires_at"],
+    [["schedule-stream", "none", "Pending"],
+     ["execute-scheduled", "Pending", "Executed"]]),
+  sequence("lifecycle-schedule-cancel-execute-fails",
+    "schedule, cancel before window, then execute must fail IntentNotPending (19)",
+    ["intent 1 Pending", "cancel before execute_after"],
+    [["cancel-scheduled", "Pending", "Cancelled"],
+     ["error-intent-not-pending", "Cancelled", "Cancelled"]]),
+  sequence("lifecycle-execute-before-due",
+    "execute before due fails IntentNotYetExecutable (20), intent stays Pending",
+    ["intent 1 Pending", "ledger time before execute_after"],
+    [["schedule-stream", "none", "Pending"],
+     ["error-intent-not-yet-executable", "Pending", "Pending"]]),
+  sequence("lifecycle-execute-after-expiry",
+    "execute at/after expiry fails IntentExpired (21; expiry inclusive: now >= expires_at reverts)",
+    ["intent 1 Pending", "ledger time at or after expires_at"],
+    [["schedule-stream", "none", "Pending"],
+     ["lifecycle-execute-expired-step", "Pending", "Pending"]]),
+  sequence("lifecycle-double-execute",
+    "second execute of one-shot intent fails IntentNotPending (19)",
+    ["intent 1 Pending", "first execute succeeds in window"],
+    [["execute-scheduled", "Pending", "Executed"],
+     ["error-intent-not-pending", "Executed", "Executed"]]),
+  sequence("lifecycle-cancel-after-execute",
+    "cancel after execute fails IntentNotPending (19)",
+    ["intent 1 executed", "sender calls cancel_scheduled"],
+    [["execute-scheduled", "Pending", "Executed"],
+     ["lifecycle-cancel-after-execute-step", "Executed", "Executed"]]),
+  sequence("lifecycle-non-owner-cancel",
+    "recipient (non-owner) cancel fails NotAuthorized (12); execute is permissionless for any keeper",
+    ["intent 1 Pending", "caller is recipient, not sender"],
+    [["schedule-stream", "none", "Pending"],
+     ["lifecycle-non-owner-cancel-step", "Pending", "Pending"]]),
+];
+
 mkdirSync(vectorsDir, { recursive: true });
 for (const scenario of scenarios) {
   const vector = build(scenario);
   const path = join(vectorsDir, `${scenario.name}.json`);
+  writeFileSync(path, JSON.stringify(vector, null, 2) + "\n");
+  console.log(`wrote ${path}`);
+}
+for (const vector of sequences) {
+  const path = join(vectorsDir, `${vector.name}.json`);
   writeFileSync(path, JSON.stringify(vector, null, 2) + "\n");
   console.log(`wrote ${path}`);
 }

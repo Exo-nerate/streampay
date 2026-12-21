@@ -82,10 +82,66 @@ of the projection: it accrues every second and is not stored contract state.
 `--interval` is in milliseconds. Values below **1000 ms** are rejected with
 exit code 2 so a forgotten flag cannot burn an RPC budget at sub-second
 cadence. The default is 5000 ms.
+## Profiles
+
+Named profiles store the settings you otherwise repeat on every call.
+
+```bash
+# A custom profile: a local sandbox RPC with its own passphrase.
+streampay profile set sandbox --network testnet \
+  --rpc-url http://localhost:8000/soroban/rpc \
+  --passphrase "Standalone Network ; February 2017" \
+  --contract <CONTRACT_ID> --signer env --secret-env MY_STELLAR_KEY
+
+streampay profile use sandbox                  # make it the default
+streampay claim-all                            # uses the default profile
+streampay --profile testnet --contract <ID> --dry-run --signer ledger \
+  --source <G...> claim-all                    # another profile, flags still win
+
+streampay profile list | show <name> | remove <name> | resolve
+```
+
+`testnet` and `mainnet` are built in and always exist; a profile with the same
+name overrides individual settings (`profile remove` reverts it). A profile must
+name its `network`; `contract`, `rpc-url`, `passphrase`, `signer`, `source`,
+`key-file`, `secret-env` and `password-env` are optional.
+
+**Precedence** for every setting is *flag > profile > built-in default*.
+`streampay profile resolve [--profile <name>] [flags]` prints each effective
+setting with its source (`flag`, `profile:<name>` or `default`), so you can see
+exactly what a command would use. The profile is picked by `--profile`, else the
+config's default (`profile use`), else none. A command whose profile has no
+contract fails with exit code 2 before any RPC call, as does an unknown profile
+(the error lists the known ones) or an invalid setting.
+
+**Secrets are never stored.** A profile holds *references*: the **name** of an
+environment variable (`--secret-env`, `--password-env`) or the path of an
+encrypted key file (`--key-file`, see `key encrypt`). Anything that looks like a
+secret key (a Stellar `S...` seed or a 64-character hex key) is rejected, both
+when you save a profile and when the config is loaded, wherever in the file it
+appears; so are credentials embedded in an RPC URL and settings named `secret`,
+`password`, `seed`, `mnemonic` or `private-key`. The error says how to reference
+a secret instead and never repeats it. If a secret ever ends up in the file,
+remove it and rotate the key. The config is written atomically, readable only by
+you (mode `0600`).
+
+**Config file location** (override with `--config <path>` or
+`$STREAMPAY_CONFIG`):
+
+| Platform | Path |
+|---|---|
+| Linux, macOS | `$XDG_CONFIG_HOME/streampay/config.json`, else `~/.config/streampay/config.json` |
+| Windows | `%APPDATA%\streampay\config.json` |
+
+The file is JSON: `{ "version": 1, "defaultProfile": "sandbox", "profiles": { ... } }`.
+A malformed config (invalid JSON, wrong version, unknown setting, bad value, a
+secret) fails with error code `CONFIG` and exit code 2, names the file, and is
+**never overwritten**: fix or delete it. `profile` commands emit the same
+`schemaVersion: 1` JSON with `--json`.
 
 ## Shell completions
 
-`streampay completion <bash|zsh|fish>` prints a static completion script for
+`streampay completions <bash|zsh|fish|powershell>` (alias: `completion`) prints a static completion script for
 every command, subcommand, and flag, including the `--network` and `--signer`
 values. The script is generated from the same command registry the CLI parses,
 and it never runs node while completing.
@@ -115,8 +171,26 @@ Fish:
 streampay completion fish > ~/.config/fish/completions/streampay.fish
 ```
 
+PowerShell (add to your `$PROFILE`):
+
+```powershell
+streampay completions powershell | Out-String | Invoke-Expression
+```
+
 Open a new shell afterwards. Regenerate the script after upgrading the CLI.
 `completion` prints a shell script, so it refuses `--json` with a `USAGE` error.
+
+## Man pages
+
+Checked-in man pages live in `man/` (`streampay.1` plus one page per command),
+generated from the same registry with `npm run man`. Regeneration is
+byte-stable (no timestamps); a test fails if the checked-in pages drift.
+
+```bash
+mkdir -p ~/.local/share/man/man1
+cp man/*.1 ~/.local/share/man/man1/
+man streampay
+```
 
 ## Signers
 
@@ -137,6 +211,25 @@ Open a new shell afterwards. Regenerate the script after upgrading the CLI.
 `--dry-run` never submits, regardless of signer mode. `--rpc-url` and
 `--network testnet|mainnet` select the RPC; defaults are Stellar testnet.
 
+## Idempotency keys
+
+Write commands (`create`, `withdraw`, `cancel`, `top-up`, `claim-all`) accept
+`--idempotency-key <key>`; when absent one is auto-generated and reported in
+`--json` output as `idempotency: {key, outcome, journal}`. Each batch's
+signed envelope is journaled (default
+`$XDG_STATE_HOME/streampay/idempotency.json`, override with
+`--idempotency-journal` or `$STREAMPAY_IDEMPOTENCY_JOURNAL`, `0600`
+permissions, never any signing secret) **before** it is sent, so rerunning
+the same command with the same key after a timeout or crash resumes the
+identical envelope instead of duplicating the write; a completed command
+replays its recorded outcome, and the same key with different parameters is
+a conflict (exit 5). Keys are scoped per account/contract/network and expire
+after 24 h, after which reuse requires `--idempotency-allow-expired` (only
+after reconciling). `--dry-run` and ledger prepare report the key without
+journaling it. There is no on-chain registry — see
+[`docs/IDEMPOTENCY.md`](../../docs/IDEMPOTENCY.md) for the guarantee
+boundaries.
+
 ## Scripting Contract
 
 `--json` emits one JSON object per invocation (watch mode emits one object per
@@ -153,11 +246,17 @@ Exit codes:
 | Code | Meaning |
 |---:|---|
 | 0 | Success, simulation, preparation, no eligible claims, or a clean SIGINT shutdown of `--watch` |
-| 1 | RPC or on-chain submission failure |
-| 2 | Invalid command or arguments (including a sub-minimum `--interval`) |
-| 3 | Signer or encrypted key failure |
-| 4 | Soroban simulation rejected the operation (e.g. `get_stream` on a missing stream) |
-| 5 | Transaction inclusion timeout |
+| 1 | `network`/`unknown` category: RPC failure, on-chain submission failure, or transaction inclusion (confirmation) timeout |
+| 2 | `validation` category: invalid command or arguments (including a sub-minimum `--interval`), an invalid profile/config (`error.code` `USAGE` or `CONFIG`), or a validation contract error |
+| 3 | `auth` category: signer or encrypted key failure, or an auth contract error |
+| 4 | `insufficient_funds` category contract error |
+| 5 | `state_conflict` category: Soroban simulation rejected the operation (e.g. `get_stream` on a missing stream) or a state-conflict contract error |
+| 6 | `rate_limit` category |
+
+Exit codes derive from the error category alone (see
+[`docs/ERROR_TAXONOMY.md`](../../docs/ERROR_TAXONOMY.md)); `--json` error
+objects carry `category`/`retryable`/`hint`/`machineCode` alongside the
+stable `error.code`/`message`.
 
 The schema and exit codes are part of the CLI's v1 scripting API. Breaking
 changes require a schema/major-version change.
@@ -184,3 +283,6 @@ every emitted line against `json-schema-v1.json`.
 ## PR description
 
 Closes #112
+## Interactive dashboard (`tui`)
+
+`streampay tui --contract <C...> --recipient <G...>` opens a keyboard-driven dashboard with Streams, Accrual, Forecast and Events panels. Keys: `tab`/arrows or `1`-`4` switch panels, `j`/`k` select, `w` withdraw, `c` cancel, `r` refresh, `q` quit. `w` and `c` only stage an action; nothing is submitted until you press `y` at the confirmation prompt. Failed refreshes show a reconnecting state and back off exponentially (capped at 30s). Without a TTY, or with `--json`, it prints JSON Lines (one `change` line per stream, then a `summary`) and exits. Keys are never logged.

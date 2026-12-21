@@ -255,13 +255,63 @@ export function spanKindToOtlp(kind: SpanKind): number {
 
 export class OtlpHttpSpanExporter implements SpanExporter {
   private endpoint: string;
+  private queue: ReadableSpan[] = [];
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private readonly batchSize: number;
+  private readonly flushIntervalMs: number;
+  private readonly maxQueueSize: number;
 
-  constructor(endpoint?: string) {
+  constructor(
+    endpoint?: string,
+    options: { batchSize?: number; flushIntervalMs?: number; maxQueueSize?: number } = {}
+  ) {
     const raw = endpoint || process.env.OTEL_EXPORTER_OTLP_ENDPOINT || "http://localhost:4318";
     this.endpoint = raw.endsWith("/v1/traces") ? raw : `${raw.replace(/\/$/, "")}/v1/traces`;
+    this.batchSize = Math.max(1, options.batchSize ?? 100);
+    this.flushIntervalMs = Math.max(0, options.flushIntervalMs ?? 250);
+    this.maxQueueSize = Math.max(this.batchSize, options.maxQueueSize ?? 10_000);
   }
 
+  /**
+   * Queue spans for batched export. Ingestion ends two spans per event, so
+   * sending one HTTP POST per span put a fetch (and, with no collector
+   * listening, a refused connection) on the ingest hot path — measured at
+   * roughly half the 500-event catch-up budget. Batching keeps the same
+   * endpoint and payload shape; only the request count changes.
+   */
   async export(spans: ReadableSpan[]): Promise<void> {
+    if (spans.length === 0) return;
+    this.queue.push(...spans);
+    if (this.queue.length > this.maxQueueSize) {
+      // A dead collector must not turn the queue into unbounded memory:
+      // drop the oldest spans, keep the newest.
+      this.queue.splice(0, this.queue.length - this.maxQueueSize);
+    }
+    if (this.queue.length >= this.batchSize) {
+      await this.flush();
+      return;
+    }
+    if (this.timer === null) {
+      this.timer = setTimeout(() => {
+        this.timer = null;
+        void this.flush();
+      }, this.flushIntervalMs);
+    }
+  }
+
+  /** Send every queued span now, in batchSize-sized requests. */
+  async flush(): Promise<void> {
+    if (this.timer !== null) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    while (this.queue.length > 0) {
+      const batch = this.queue.splice(0, this.batchSize);
+      await this.sendBatch(batch);
+    }
+  }
+
+  private async sendBatch(spans: ReadableSpan[]): Promise<void> {
     if (spans.length === 0) return;
 
     const payload = {
@@ -488,3 +538,130 @@ export const globalIndexerTracer = new Tracer({
   serviceName: "streampay-indexer",
   exporters: [new OtlpHttpSpanExporter()],
 });
+
+// ── Ledger Gap Telemetry (Issue #483) ─────────────────────────────────────────
+
+export interface LedgerGapRecord {
+  from: number;
+  to: number;
+  size: number;
+  source: string;
+  detectedAt: number;
+}
+
+export interface MetricSample {
+  name: string;
+  value: number;
+  labels: Record<string, string>;
+  timestamp: number;
+}
+
+export class TelemetryMetricsRegistry {
+  private readonly maxSamples: number;
+  private readonly maxCounterEntries: number;
+  private readonly maxLabelKeyLength: number;
+  private readonly maxLabelValueLength: number;
+  private readonly maxLabelsPerMetric: number;
+  private samples: MetricSample[] = [];
+  private counters = new Map<string, number>();
+
+  constructor(options?: {
+    maxSamples?: number;
+    maxCounterEntries?: number;
+    maxLabelKeyLength?: number;
+    maxLabelValueLength?: number;
+    maxLabelsPerMetric?: number;
+  }) {
+    this.maxSamples = options?.maxSamples ?? 1000;
+    this.maxCounterEntries = options?.maxCounterEntries ?? 500;
+    this.maxLabelKeyLength = options?.maxLabelKeyLength ?? 64;
+    this.maxLabelValueLength = options?.maxLabelValueLength ?? 128;
+    this.maxLabelsPerMetric = options?.maxLabelsPerMetric ?? 10;
+  }
+
+  private sanitizeLabels(labels: Record<string, string>): Record<string, string> {
+    const sanitized: Record<string, string> = {};
+    const keys = Object.keys(labels).sort().slice(0, this.maxLabelsPerMetric);
+    for (const key of keys) {
+      const cleanKey = key.slice(0, this.maxLabelKeyLength);
+      const cleanVal = String(labels[key]).slice(0, this.maxLabelValueLength);
+      sanitized[cleanKey] = cleanVal;
+    }
+    return sanitized;
+  }
+
+  recordCounter(name: string, value: number, labels: Record<string, string> = {}): void {
+    const cleanLabels = this.sanitizeLabels(labels);
+    const key = `${name}:${JSON.stringify(cleanLabels)}`;
+
+    if (this.counters.has(key)) {
+      this.counters.set(key, (this.counters.get(key) ?? 0) + value);
+    } else {
+      if (this.counters.size >= this.maxCounterEntries) {
+        const firstKey = this.counters.keys().next().value;
+        if (firstKey !== undefined) {
+          this.counters.delete(firstKey);
+        }
+      }
+      this.counters.set(key, value);
+    }
+
+    if (this.samples.length >= this.maxSamples) {
+      this.samples.shift();
+    }
+    this.samples.push({
+      name,
+      value,
+      labels: cleanLabels,
+      timestamp: Date.now(),
+    });
+  }
+
+  getCounter(name: string, labels: Record<string, string> = {}): number {
+    const cleanLabels = this.sanitizeLabels(labels);
+    const key = `${name}:${JSON.stringify(cleanLabels)}`;
+    return this.counters.get(key) ?? 0;
+  }
+
+  getSamples(name?: string): MetricSample[] {
+    return name ? this.samples.filter((s) => s.name === name) : [...this.samples];
+  }
+
+  clear(): void {
+    this.samples = [];
+    this.counters.clear();
+  }
+}
+
+export const globalMetricsRegistry = new TelemetryMetricsRegistry();
+
+export function emitLedgerGapTelemetry(gap: LedgerGapRecord): void {
+  // Counter metric for gap count and gap size (ledgers missed), labeled by source
+  globalMetricsRegistry.recordCounter("indexer_ledger_gap_count_total", 1, { source: gap.source });
+  globalMetricsRegistry.recordCounter("indexer_ledger_gap_size_total", gap.size, { source: gap.source });
+
+  const activeSpan = globalIndexerTracer.getActiveSpan();
+  if (activeSpan) {
+    activeSpan.addEvent("ledger_gap_detected", {
+      "gap.from": gap.from,
+      "gap.to": gap.to,
+      "gap.size": gap.size,
+      "gap.source": gap.source,
+    });
+    activeSpan.setAttribute("indexer.ledger_gap", true);
+  }
+
+  // Structured warning log with exact range
+  console.warn(
+    JSON.stringify({
+      level: "warn",
+      event: "ledger_gap_detected",
+      source: gap.source,
+      range: `[${gap.from}..${gap.to}]`,
+      from: gap.from,
+      to: gap.to,
+      size: gap.size,
+      message: `Ledger gap detected: missed ledgers [${gap.from}..${gap.to}] (${gap.size} ledgers) from source '${gap.source}'`,
+    })
+  );
+}

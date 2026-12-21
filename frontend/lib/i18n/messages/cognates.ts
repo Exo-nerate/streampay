@@ -19,9 +19,96 @@ export const COGNATE_KEYS = [
   "pay.invoice.title",
   "pay.invoice.unit.tokens",
   "pay.terminal.status",
+  // "Webhooks" is the accepted borrowing in Spanish UI copy.
+  "settings.webhooks",
+  // "Error" is the standard Spanish UI term.
+  "toast.type.error",
   // "Asset" is the word used in German UI copy, and "/s" is a unit symbol.
   "form.asset",
   "form.unitPerSecond",
+  // Proper nouns, code snippets, units and symbols migrated from the
+  // benchmarks/landing/governance/listings sweep: identical in every locale.
+  "webhooks.dashboard",
+  "webhooks.signatureHeader",
+  "webhooks.endpointsTab",
+  "webhooks.urlPlaceholder",
+  "webhooks.idLabel",
+  "webhooks.status",
+  "webhooks.streamHash",
+  // Proper nouns, code snippets, units and symbols migrated from the
+  // benchmarks/landing/governance/listings sweep: identical in every locale.
+  "payrollPlanning.diff",
+  // "Version" is the same word in German UI copy.
+  "templateHistory.version",
+  "payrollPlanning.version",
+  "payrollPlanning.versionShort",
+  "payrollPlanning.tokenLabel",
+  // Proper nouns, code snippets, units and symbols migrated from the
+  // benchmarks/landing/governance/listings sweep: identical in every locale.
+  "notifications.endpointPlaceholder",
+  "notifications.hmacPlaceholder",
+  "notifications.emailPlaceholder",
+  "notifications.idempotencyKey",
+  "notifications.evtExample",
+  "notifications.signatureHeader",
+  "notifications.backoffFormula",
+  // Proper nouns, code snippets, units and symbols migrated from the
+  // benchmarks/landing/governance/listings sweep: identical in every locale.
+  "streamDetail.streamHash",
+  "streamDetail.streamHashUpper",
+  "streamDetail.sender",
+  "streamDetail.token",
+  "streamDetail.live",
+  "streamDetail.cancelable",
+  "streamDetail.status",
+  // Proper nouns, code snippets, units and symbols migrated from the
+  // benchmarks/landing/governance/listings sweep: identical in every locale.
+  "benchmarks.sablier",
+  "benchmarks.superfluid",
+  "benchmarks.usd",
+  "benchmarks.arbitrum",
+  "benchmarks.ethereum",
+  "benchmarks.bytesUnit",
+  "benchmarks.stateArchival",
+  "benchmarks.sstore",
+  "benchmarks.rentRate",
+  "benchmarks.ledgerTime",
+  "benchmarks.withdrawFn",
+  "benchmarks.topUpFn",
+  "benchmarks.cancelFn",
+  "benchmarks.gitCheckout",
+  "benchmarks.forgeTest",
+  "benchmarks.competitorsJson",
+  "benchmarks.disputePrTitle",
+  "benchmarks.cargoRun",
+  "benchmarks.npmVerify",
+  "landing.brandLower",
+  "landing.faq",
+  "landing.benchmarks",
+  "landing.githubLink",
+  "landing.simulator",
+  "landing.case.vesting.label",
+  "governance.status",
+  "governance.secondsUnit",
+  "governance.contractPlaceholder",
+  "governance.asset",
+  "governance.addressPlaceholder",
+  "governance.acceptGovernorFn",
+  "listings.introAfter",
+  "listings.asset",
+  "listings.status",
+  "listings.kAtLeast",
+  "listings.idLabel",
+  "listings.hmac",
+  "templateJson.fieldToken",
+  "templateJson.fieldCancelable",
+  "publicShare.streamTitle",
+  "publicShare.token",
+  // "Asset" is the German UI word (see form.asset); "C…" is a contract-id
+  // symbol and "stroops" is the Stellar unit name in every locale.
+  "timeline.filters.asset",
+  "notifications.assetContractPlaceholder",
+  "notifications.stroops",
 ] as const satisfies readonly MessageKey[];
 
 export const COGNATE_SET: ReadonlySet<string> = new Set(COGNATE_KEYS);

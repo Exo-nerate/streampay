@@ -14,6 +14,19 @@
         "network": { "enum": ["testnet", "mainnet"] },
         "contract": { "type": "string" },
         "streamIds": { "type": "array", "items": { "type": "string" } },
+        "idempotency": {
+          "type": "object",
+          "description": "Idempotency key + outcome for a write command (issue #821).",
+          "required": ["key", "outcome", "journal"],
+          "properties": {
+            "key": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "outcome": {
+              "enum": ["submitted", "resumed", "replayed", "simulated", "prepared", "nothing-to-claim", "unknown"]
+            },
+            "journal": { "type": "string" }
+          },
+          "additionalProperties": false
+        },
         "hasMore": { "type": "boolean" },
         "transactions": {
           "type": "array",
@@ -49,7 +62,35 @@
         "error": {
           "type": "object",
           "required": ["code", "message"],
-          "properties": { "code": { "type": "string" }, "message": { "type": "string" } },
+          "properties": {
+            "code": { "type": "string" },
+            "message": { "type": "string" },
+            "category": {
+              "enum": [
+                "validation",
+                "auth",
+                "insufficient_funds",
+                "state_conflict",
+                "rate_limit",
+                "network",
+                "unknown"
+              ]
+            },
+            "retryable": { "type": "boolean" },
+            "hint": { "type": "string" },
+            "machineCode": { "type": "string" }
+          },
+          "additionalProperties": false
+        },
+        "idempotency": {
+          "type": "object",
+          "description": "Idempotency key + outcome for a failed write command (issue #821); outcome is unknown when the write may have landed.",
+          "required": ["key", "outcome", "journal"],
+          "properties": {
+            "key": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "outcome": { "enum": ["unknown"] },
+            "journal": { "type": "string" }
+          },
           "additionalProperties": false
         }
       },
@@ -126,6 +167,26 @@
             { "type": "null" }
           ]
         }
+      },
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "description": "Result of a `profile` subcommand; each subcommand returns the fields listed for it in README.md.",
+      "required": ["schemaVersion", "ok", "command", "configPath"],
+      "properties": {
+        "schemaVersion": { "const": 1 },
+        "ok": { "const": true },
+        "command": {
+          "enum": ["profile list", "profile show", "profile set", "profile remove", "profile use", "profile resolve"]
+        },
+        "configPath": { "type": "string" },
+        "defaultProfile": { "type": ["string", "null"] },
+        "profiles": { "type": "array", "items": { "type": "object" } },
+        "profile": { "type": ["object", "string", "null"] },
+        "settings": { "type": "object" },
+        "name": { "type": "string" },
+        "revertedToBuiltin": { "type": "boolean" }
       },
       "additionalProperties": false
     }

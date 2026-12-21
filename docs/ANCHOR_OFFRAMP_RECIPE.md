@@ -6,6 +6,50 @@
 
 ---
 
+## Interactive Session Manager (`frontend/lib/offramp/interactive-session.ts`)
+
+The SEP-24 interactive page is opened in a named popup. The session manager
+tracks its lifecycle and settles exactly once via the first of three signals:
+
+| Signal | Resulting state |
+|---|---|
+| Valid `postMessage` from anchor origin | `completed` |
+| User closes popup (poll) | `abandoned` |
+| Configurable timeout (default 30 min) | `timed-out` |
+| Popup blocked by browser | `blocked` |
+
+**Origin check**: every `postMessage` is checked against the origin derived
+from the interactive URL. Messages from any other origin are silently ignored.
+This includes anchor subdomain redirects — if the anchor redirects the popup
+to a different subdomain before posting back, the origin check will fail and
+the session falls back to status polling. The UI should explain this to the
+user with copy such as: *"Your anchor's page moved during the session. Use
+'Check status' to see the latest update."*
+
+**Redirect fallback**: when the popup is blocked (common on mobile), the
+session settles as `blocked` and the caller should render a direct link to
+`interactiveUrl` for the user to open manually.
+
+**Reload recovery**: `isSessionResumable(transactionId)` returns `true` when
+a session was opened but not yet settled before the page reloaded. The cash-out
+UI should check this on mount and show a "Check status" state rather than a
+dead spinner.
+
+**Security notes**:
+- `noopener,noreferrer` is set on `window.open`. The anchor page cannot access
+  `window.opener`, but SEP-24 `postMessage` still works because the anchor
+  targets the opener *origin*, not the reference.
+- StreamPay never reads, stores, or logs any fields from the anchor page or the
+  `postMessage` payload. Completion always triggers a status re-fetch; the
+  payload is ignored.
+- No anchor-specific branches; no KYC or fiat data handling in this module.
+
+---
+
+## Operator checklist
+
+Before evaluating a provider, follow the [Anchor integration runbook](./ANCHOR_RUNBOOK.md). This runbook is the source of truth for verification, smoke tests, go/no-go, monitoring, and rollback. The examples below are illustrative, not production approval.
+
 ## 1. Overview & Objective
 
 This recipe documents and prototypes how StreamPay functions as the **crypto-leg of real-world payroll payouts**.
@@ -93,11 +137,42 @@ Response:
 ```
 
 ### Phase 3: SEP-10 Stellar Authentication
-The client authenticates their Stellar account by signing a cryptographic challenge transaction (SEP-10):
-```http
-GET /auth?account=G_RECIPIENT_ADDRESS HTTP/1.1
-```
-The Anchor returns a challenge XDR; the client signs it with the recipient's private key and exchanges it for a JWT bearer token.
+
+Implemented by `Sep10AuthClient` in `frontend/lib/offramp/sep10.ts`
+(anchor-agnostic; discovery values come from the SEP-1 stellar.toml
+`WEB_AUTH_ENDPOINT` and `SIGNING_KEY`):
+
+1. `GET {WEB_AUTH_ENDPOINT}?account=G...` returns a challenge
+   transaction XDR plus the anchor's declared `network_passphrase`.
+2. The challenge is verified **before any signing prompt** and
+   fail-closed: declared passphrase matches the connected network;
+   transaction source is the SEP-1 `SIGNING_KEY`; sequence number is 0
+   (the signed challenge can never be submitted); finite, sane,
+   unexpired time bounds spanning at most one hour; first operation is
+   `manageData` sourced from the user's account named
+   `<home-domain> auth` with a 64-character base64 nonce; the only
+   permitted subsequent operation is the SEP-10 `web_auth_domain`
+   manageData from the signing key; and the anchor's own signature on
+   the challenge verifies. Any deviation is a typed `Sep10Error` and
+   nothing is signed.
+3. The verified challenge is signed through the existing wallet
+   adapter (`frontend/lib/wallet-adapter.ts`) — StreamPay never
+   handles a raw secret key. Contract (C...) accounts fail with a
+   typed `unsupported_account` error until a wallet path genuinely
+   supports SEP-10 signing for them. The returned XDR must hash to
+   the same transaction that was verified.
+4. The signed challenge is exchanged (`POST {WEB_AUTH_ENDPOINT}`) for
+   a JWT. The token is kept **in memory only** — never in
+   `localStorage`/`sessionStorage`, a URL, or a log line — bound to
+   the authenticated account (dropped on account switch), refreshed
+   single-flight on expiry or a 401 from an authenticated request,
+   and given a conservative 15-minute local TTL when the anchor omits
+   the `exp` claim. Discovery is cached for at most five minutes and
+   force-refreshed once on a signing-key mismatch, so `SIGNING_KEY`
+   rotation does not pin a stale key.
+
+KYC, fiat payout, and custody remain entirely inside the anchor's
+hosted flow; this client only proves account control.
 
 ### Phase 4: Initiate SEP-24 Interactive Off-Ramp
 The recipient client submits the off-ramp intent:
@@ -234,3 +309,56 @@ node scripts/anchor_offramp_demo.js
    - Trustline bootstrap missing (`op_no_trust`)
    - HTTP 429 rate limit backoff and retry handling
    - Geo-fencing & KYC refusal failure scenarios
+
+---
+
+## 7. Adding Recorded SEP-1 / SEP-24 Conformance Fixtures
+
+Offline conformance fixtures for the SEP-1 (`stellar.toml`) and SEP-24 parsers live under `frontend/lib/__fixtures__/offramp/` and are exercised by `frontend/lib/offramp/conformance.spec.ts`.
+
+To add a new recorded payload shape:
+1. Save the sanitized JSON or TOML file under `frontend/lib/__fixtures__/offramp/sep1/` or `sep24/`.
+2. **Sanitize before committing**:
+   - Replace real Stellar addresses with synthetic `GANCHOR...` / `GISSUER...` placeholders and never include `S...` secret seeds.
+   - Strip all auth tokens (`Bearer`, JWTs, `access_token`, `refresh_token`) and all KYC/bank-account keys (`kyc_status`, `iban`, `routing_number`, `bank_account`, `ssn`, etc.).
+   - Use `https://anchor.example.test/...` for valid URLs (or `http://...` only in explicit negative fixtures).
+3. Document the fixture's provenance (recorded vs. hand-authored from spec) in `frontend/lib/__fixtures__/offramp/README.md`.
+4. Add a conformance assertion in `frontend/lib/offramp/conformance.spec.ts` and run `npm test` in `frontend/`.
+## 7. Runbook: Failure Taxonomy, Recovery States & Operator Guidance (#776)
+
+StreamPay is **anchor-agnostic** by design: there is no named anchor partner, no availability commitment, and no anchor-specific code path outside a generic SEP-1/24/38 client (`frontend/lib/anchor-live.ts`, recovery taxonomy in `frontend/lib/offramp.ts`). StreamPay never holds fiat, never collects or stores KYC/bank details, and never custodies funds in this flow.
+
+### Failure Class Reference
+
+| Failure Class | Where the Money Is | Retryable? | Operator / User Guidance |
+|---|---|---|---|
+| `hosted_flow_expired` | `in_stream` or `in_wallet` | Yes | Hosted KYC/bank session timed out before on-chain payment. Start a fresh SEP-24 session when ready. |
+| `kyc_rejected` | `in_stream` or `in_wallet` | No (same anchor) | Anchor declined verification/jurisdiction. StreamPay cannot override anchor compliance; use another anchor or on-chain transfer. |
+| `payment_sent_anchor_error` | `with_anchor` | **Do NOT re-pay** | Stellar payment was delivered to anchor, but fiat payout errored. Save off-ramp ID + Stellar tx hash; await anchor refund or contact anchor support. |
+| `refunded` | `refunded` (in wallet) | Yes | Anchor returned funds on-chain (`refunds.payments`). `OfframpSessionManager.reconcileRefunds` deduplicates by `txHash` so repeated polls cannot double-credit. |
+| `amount_asset_mismatch_refund` | `refunded` (in wallet) | Yes | Sent amount or asset did not match SEP-24 quote; anchor refunded on-chain. Confirm wallet balance and initiate a fresh quote. |
+| `anchor_downtime` | `with_anchor` if paid, else `in_stream`/`in_wallet` | Yes (status poll only if paid) | Anchor returned 429/5xx, timed out, or returned malformed JSON. Use the same `idempotencyKey` (`OfframpSessionManager`) so retries cannot double-pay. |
+
+### What StreamPay Cannot Do
+
+- **Cannot force anchor or fiat outcomes:** StreamPay cannot compel an anchor to approve KYC, accelerate ACH/SEPA/Wire clearing, or override bank rejections.
+- **Cannot reverse settled Stellar payments:** Once tokens leave the recipient's Stellar wallet to the anchor's custody address, only the anchor can execute the fiat payout or issue an on-chain refund.
+- **Hardened Mock Anchor Test Double:** [`scripts/lib/mock_anchor.mjs`](../scripts/lib/mock_anchor.mjs) provides deterministic, scriptable scenarios (`happy_path`, `rate_limit_429`, `expiry`, `kyc_rejected`, `error_after_payment`, `refund`, `amount_asset_mismatch`, `malformed_response`, `slow_response`, `downtime_503`) for automated testing without live anchor dependencies.
+
+### UI Wiring
+
+`frontend/components/OfframpRecoveryPanel.tsx` is mounted on the stream detail page (`/stream/[id]`) with the real stream id, asset code, available amount, and withdrawn state. It registers the session in `OfframpSessionManager` (idempotent per stream + anchor transaction), records the Stellar payment submission once so retries cannot double-pay, reconciles refunds with tx-hash deduplication, and renders `classifyOfframpFailure` recovery states. Live anchor connection: set `NEXT_PUBLIC_ANCHOR_HOME_DOMAIN` to an anchor home domain and `frontend/lib/anchor-live.ts` discovers `TRANSFER_SERVER_SEP0024` / `ANCHOR_QUOTE_SERVER` from `https://<domain>/.well-known/stellar.toml` (top-level HTTPS endpoints only), polls `GET /transaction?id=` for SEP-24 status (terminal-status stop, stale data fails closed with `AnchorStaleError` instead of being presented as live), and fetches SEP-38 firm quotes via `POST /quote` (expired quotes rejected). SEP-38 `/quote` and SEP-24 `/transaction` normally require a SEP-10 JWT: the user pastes the token from their own anchor session into the panel (memory only, never stored or put in env); a 401 surfaces as an error, never simulated data. With no anchor configured, both panels show labelled user-entered fallback only. A wallet-signed SEP-10 challenge flow and a named live anchor partner remain operator choices, not code defaults.
+## 7. Not the Same as Path-Payment Claim Routing (#799)
+
+Converting withdrawn funds into a *different on-chain asset* is a separate
+feature from off-ramping to fiat: see
+[Path-payment claim routing](PATH_PAYMENT_CLAIM_ROUTING.md). In short, a
+path payment swaps through the Stellar DEX into an asset the recipient
+chooses, in one user-signed atomic transaction with a recipient-set
+minimum-received / maximum-sent bound — no anchor, no KYC, no custody, and
+failure leaves the funds in the source asset. An anchor off-ramp (this
+recipe) is the regulated fiat exit: SEP-10 authentication, SEP-24/SEP-6
+interactive KYC, and banking-rail settlement. The two compose — a recipient
+may convert on the DEX first and then off-ramp the resulting asset, or
+off-ramp the streamed asset directly — but neither substitutes for the
+other, and neither modifies the StreamPay contracts.

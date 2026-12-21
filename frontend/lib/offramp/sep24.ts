@@ -1,220 +1,427 @@
-import { validateUrlSync } from "./ssrf.ts";
-import type { AnchorCapability, AnchorRegistryEntry, CapabilityAsset, CapabilityState } from "./types.ts";
+import { assertHttpsUrl, OfframpParseError, type OfframpSurface } from "./errors.ts";
 
-export interface ProbeOptions {
-  fetchImpl?: typeof fetch;
-  timeoutMs?: number;
-  maxBytes?: number;
-  ttlMs?: number;
-  now?: () => number;
-  cache?: Map<string, AnchorCapability>;
+export interface Sep24AssetInfo {
+  enabled: boolean;
+  fee_fixed?: number;
+  fee_percent?: number;
+  min_amount?: number;
+  max_amount?: number;
 }
 
-const DEFAULT_TIMEOUT = 10000;
-const DEFAULT_MAX_BYTES = 64 * 1024;
-const DEFAULT_TTL = 5 * 60 * 1000;
-
-function toStr(v: unknown): string {
-  if (v === undefined || v === null) return "0";
-  return String(v);
+export interface Sep24FeaturesInfo {
+  account_creation?: boolean;
+  claimable_balances?: boolean;
 }
 
-function normaliseAsset(raw: unknown, fallbackCode?: string, fallbackIssuer?: string): CapabilityAsset | null {
-  if (!raw || typeof raw !== "object") return null;
-  const r = raw as Record<string, unknown>;
-  const code = String(r.code ?? r.asset_code ?? r.assetCode ?? fallbackCode ?? "");
-  if (!code) return null;
-  const issuer = String(r.issuer ?? r.asset_issuer ?? r.assetIssuer ?? fallbackIssuer ?? "");
-  const enabled = r.enabled === undefined ? true : Boolean(r.enabled);
-  return {
-    code,
-    issuer,
-    feeFixed: toStr(r.fee_fixed ?? r.feeFixed ?? r.fixed_fee ?? "0"),
-    feePercent: toStr(r.fee_percent ?? r.feePercent ?? r.percent_fee ?? "0"),
-    minAmount: r.min_amount !== undefined || r.minAmount !== undefined ? toStr(r.min_amount ?? r.minAmount) : undefined,
-    maxAmount: r.max_amount !== undefined || r.maxAmount !== undefined ? toStr(r.max_amount ?? r.maxAmount) : undefined,
-    enabled,
-  };
+export interface Sep24FeeInfo {
+  enabled: boolean;
+  authentication_required?: boolean;
+  description?: string;
 }
 
-function normaliseWithdraw(withdraw: unknown): CapabilityAsset[] {
-  const assets: CapabilityAsset[] = [];
-  if (!withdraw) return assets;
-  if (Array.isArray(withdraw)) {
-    for (const item of withdraw) {
-      const a = normaliseAsset(item);
-      if (a) assets.push(a);
+export interface Sep24Info {
+  withdraw: Record<string, Sep24AssetInfo>;
+  deposit?: Record<string, Sep24AssetInfo>;
+  features?: Sep24FeaturesInfo;
+  fee?: Sep24FeeInfo;
+}
+
+export interface Sep24InteractiveResponse {
+  type: string;
+  url: string;
+  id: string;
+}
+
+export type Sep24TransactionStatus =
+  | "incomplete"
+  | "pending_user_transfer_start"
+  | "pending_user_transfer_complete"
+  | "pending_external"
+  | "pending_anchor"
+  | "pending_stellar"
+  | "pending_trust"
+  | "pending_user"
+  | "completed"
+  | "refunded"
+  | "expired"
+  | "no_market"
+  | "too_small"
+  | "too_large"
+  | "error";
+
+const VALID_SEP24_STATUSES = new Set<Sep24TransactionStatus>([
+  "incomplete",
+  "pending_user_transfer_start",
+  "pending_user_transfer_complete",
+  "pending_external",
+  "pending_anchor",
+  "pending_stellar",
+  "pending_trust",
+  "pending_user",
+  "completed",
+  "refunded",
+  "expired",
+  "no_market",
+  "too_small",
+  "too_large",
+  "error",
+]);
+
+export interface Sep24Transaction {
+  id: string;
+  kind?: "withdrawal" | "deposit";
+  status: Sep24TransactionStatus;
+  status_eta?: number;
+  amount_in?: string;
+  amount_out?: string;
+  amount_fee?: string;
+  asset_code?: string;
+  asset_issuer?: string;
+  withdraw_anchor_account?: string;
+  withdraw_memo?: string;
+  withdraw_memo_type?: "text" | "id" | "hash";
+  stellar_transaction_id?: string;
+  external_transaction_id?: string;
+  more_info_url?: string;
+  started_at?: string;
+  completed_at?: string;
+  message?: string;
+  refunded?: boolean;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseOptionalNumber(
+  value: unknown,
+  surface: OfframpSurface,
+  field: string
+): number | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new OfframpParseError("INVALID_FIELD_TYPE", surface, `Invalid number for "${field}"`, field);
     }
-    return assets;
+    return value;
   }
-  if (typeof withdraw === "object") {
-    const obj = withdraw as Record<string, unknown>;
-    for (const [key, val] of Object.entries(obj)) {
-      // key may be "CODE" or "CODE:ISSUER"
-      let fallbackCode = key;
-      let fallbackIssuer = "";
-      if (key.includes(":")) {
-        const [c, i] = key.split(":");
-        fallbackCode = c;
-        fallbackIssuer = i;
-      }
-      if (val && typeof val === "object") {
-        const a = normaliseAsset(val, fallbackCode, fallbackIssuer);
-        if (a) assets.push(a);
-      } else {
-        // boolean enabled shorthand
-        assets.push({
-          code: fallbackCode,
-          issuer: fallbackIssuer,
-          feeFixed: "0",
-          feePercent: "0",
-          enabled: Boolean(val),
-        });
-      }
+  if (typeof value === "string" && value.trim().length > 0) {
+    const parsed = Number(value);
+    if (!Number.isFinite(parsed)) {
+      throw new OfframpParseError("INVALID_FIELD_TYPE", surface, `Invalid numeric string for "${field}"`, field);
     }
+    return parsed;
   }
-  return assets;
+  throw new OfframpParseError(
+    "INVALID_FIELD_TYPE",
+    surface,
+    `Expected number or numeric string for "${field}"`,
+    field
+  );
 }
 
-function cacheKey(transferServer: string): string {
-  return transferServer;
-}
-
-export async function probeCapabilities(
-  transferServer: string,
-  opts: ProbeOptions = {}
-): Promise<CapabilityState> {
-  const fetchImpl = opts.fetchImpl ?? fetch;
-  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT;
-  const maxBytes = opts.maxBytes ?? DEFAULT_MAX_BYTES;
-  const ttlMs = opts.ttlMs ?? DEFAULT_TTL;
-  const now = opts.now ?? Date.now;
-  const cache = opts.cache ?? capabilityCache;
-
-  const check = validateUrlSync(transferServer);
-  if (!check.safe) {
-    return { status: "unreachable", reason: check.reason ?? "blocked" };
-  }
-
-  // Build info URL
-  let infoUrl: string;
-  try {
-    const u = new URL(transferServer);
-    infoUrl = `${u.origin}${u.pathname.replace(/\/$/, "")}/info`;
-  } catch {
-    return { status: "malformed", reason: "bad transfer server URL" };
-  }
-
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  let res: Response;
-  try {
-    res = await fetchImpl(infoUrl, { signal: controller.signal });
-  } catch (err: unknown) {
-    clearTimeout(timer);
-    const msg = err instanceof Error ? err.message : String(err);
-    // try stale cache
-    const cached = cache.get(cacheKey(transferServer));
-    if (cached) {
-      const stale = { ...cached, stale: true, fetchedAt: cached.fetchedAt };
-      return { status: "ok", capability: stale };
+function parseOptionalAmountString(
+  value: unknown,
+  surface: OfframpSurface,
+  field: string
+): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed.length === 0 || !Number.isFinite(Number(trimmed))) {
+      throw new OfframpParseError("INVALID_FIELD_TYPE", surface, `Invalid amount string for "${field}"`, field);
     }
-    if (msg.toLowerCase().includes("abort")) return { status: "unreachable", reason: "request timed out" };
-    return { status: "unreachable", reason: msg };
+    return trimmed;
   }
-  clearTimeout(timer);
-
-  if (!res.ok) {
-    const cached = cache.get(cacheKey(transferServer));
-    if (cached) {
-      return { status: "ok", capability: { ...cached, stale: true } };
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new OfframpParseError("INVALID_FIELD_TYPE", surface, `Invalid amount number for "${field}"`, field);
     }
-    return { status: "unreachable", reason: `HTTP ${res.status}` };
+    return String(value);
   }
-
-  const cl = res.headers.get("content-length");
-  if (cl && parseInt(cl, 10) > maxBytes) {
-    return { status: "unreachable", reason: "response too large" };
-  }
-  let text: string;
-  try {
-    text = await res.text();
-  } catch (err: unknown) {
-    return { status: "unreachable", reason: err instanceof Error ? err.message : String(err) };
-  }
-  if (text.length > maxBytes) {
-    return { status: "unreachable", reason: "response too large" };
-  }
-
-  let json: unknown;
-  try {
-    json = JSON.parse(text);
-  } catch (err: unknown) {
-    return { status: "malformed", reason: err instanceof Error ? err.message : String(err) };
-  }
-  if (!json || typeof json !== "object") {
-    return { status: "malformed", reason: "empty/invalid json" };
-  }
-
-  const obj = json as Record<string, unknown>;
-  const withdraw = obj.withdraw ?? obj.withdrawal;
-  const assets = normaliseWithdraw(withdraw);
-
-  const cap: AnchorCapability = {
-    homeDomain: "",
-    transferServer,
-    assets,
-    fetchedAt: now(),
-    ttlMs,
-    stale: false,
-  };
-  cache.set(cacheKey(transferServer), cap);
-  return { status: "ok", capability: cap };
+  throw new OfframpParseError(
+    "INVALID_FIELD_TYPE",
+    surface,
+    `Expected string or number for "${field}"`,
+    field
+  );
 }
 
-// Module-level cache
-export const capabilityCache = new Map<string, AnchorCapability>();
-
-export function getCachedCapability(transferServer: string, now: () => number = Date.now): AnchorCapability | undefined {
-  const c = capabilityCache.get(cacheKey(transferServer));
-  if (!c) return undefined;
-  const age = now() - c.fetchedAt;
-  const stale = age > c.ttlMs;
-  return stale ? { ...c, stale: true } : c;
+function parseOptionalString(
+  value: unknown,
+  surface: OfframpSurface,
+  field: string
+): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string") {
+    throw new OfframpParseError("INVALID_FIELD_TYPE", surface, `Expected string for "${field}"`, field);
+  }
+  return value;
 }
 
-export function clearCapabilityCache(): void {
-  capabilityCache.clear();
-}
-
-export async function getCapabilities(
-  entry: AnchorRegistryEntry,
-  discovery: { transferServerSep24?: string } | string,
-  opts: ProbeOptions = {}
-): Promise<CapabilityState> {
-  const transferServer =
-    typeof discovery === "string" ? discovery : discovery.transferServerSep24 ?? "";
-  if (!transferServer) {
-    return { status: "malformed", reason: "no transfer server" };
+function parseAssetMap(
+  rawMap: unknown,
+  section: string
+): Record<string, Sep24AssetInfo> {
+  if (!isPlainObject(rawMap)) {
+    throw new OfframpParseError(
+      "INVALID_FIELD_TYPE",
+      "sep24_info",
+      `Expected object for "${section}"`,
+      section
+    );
   }
-  // Check cache freshness
-  const now = opts.now ?? Date.now;
-  const cached = (opts.cache ?? capabilityCache).get(cacheKey(transferServer));
-  if (cached && now() - cached.fetchedAt <= cached.ttlMs) {
-    return { status: "ok", capability: { ...cached, homeDomain: entry.homeDomain, stale: false } };
+  const result: Record<string, Sep24AssetInfo> = {};
+  for (const [assetCode, rawEntry] of Object.entries(rawMap)) {
+    if (!isPlainObject(rawEntry)) {
+      throw new OfframpParseError(
+        "INVALID_FIELD_TYPE",
+        "sep24_info",
+        `Expected object for "${section}.${assetCode}"`,
+        `${section}.${assetCode}`
+      );
+    }
+    if (typeof rawEntry.enabled !== "boolean") {
+      throw new OfframpParseError(
+        "INVALID_FIELD_TYPE",
+        "sep24_info",
+        `Expected boolean for "${section}.${assetCode}.enabled"`,
+        `${section}.${assetCode}.enabled`
+      );
+    }
+    result[assetCode] = {
+      enabled: rawEntry.enabled,
+      fee_fixed: parseOptionalNumber(rawEntry.fee_fixed, "sep24_info", `${section}.${assetCode}.fee_fixed`),
+      fee_percent: parseOptionalNumber(rawEntry.fee_percent, "sep24_info", `${section}.${assetCode}.fee_percent`),
+      min_amount: parseOptionalNumber(rawEntry.min_amount, "sep24_info", `${section}.${assetCode}.min_amount`),
+      max_amount: parseOptionalNumber(rawEntry.max_amount, "sep24_info", `${section}.${assetCode}.max_amount`),
+    };
   }
-  const result = await probeCapabilities(transferServer, { ...opts, now });
-  if (result.status === "ok") {
-    result.capability.homeDomain = entry.homeDomain;
-  }
-  // asset-not-supported handling is left to caller; here just return.
   return result;
 }
 
-export function findCapabilityAsset(
-  cap: AnchorCapability,
-  code: string,
-  issuer: string
-): CapabilityAsset | undefined {
-  return cap.assets.find((a) => a.code === code && a.issuer === issuer);
+/**
+ * Parses a SEP-24 `GET /info` payload, normalizing numeric/string fees and dropping unknown fields.
+ */
+export function parseSep24Info(payload: unknown): Sep24Info {
+  if (!isPlainObject(payload)) {
+    throw new OfframpParseError("INVALID_PAYLOAD", "sep24_info", "SEP-24 /info payload must be an object");
+  }
+  if (payload.withdraw === undefined) {
+    throw new OfframpParseError(
+      "MISSING_REQUIRED_FIELD",
+      "sep24_info",
+      'Missing required field "withdraw" in SEP-24 /info',
+      "withdraw"
+    );
+  }
+  const withdraw = parseAssetMap(payload.withdraw, "withdraw");
+  const deposit =
+    payload.deposit !== undefined ? parseAssetMap(payload.deposit, "deposit") : undefined;
+
+  let features: Sep24FeaturesInfo | undefined;
+  if (payload.features !== undefined) {
+    if (!isPlainObject(payload.features)) {
+      throw new OfframpParseError("INVALID_FIELD_TYPE", "sep24_info", 'Expected object for "features"', "features");
+    }
+    features = {
+      ...(typeof payload.features.account_creation === "boolean"
+        ? { account_creation: payload.features.account_creation }
+        : {}),
+      ...(typeof payload.features.claimable_balances === "boolean"
+        ? { claimable_balances: payload.features.claimable_balances }
+        : {}),
+    };
+  }
+
+  let fee: Sep24FeeInfo | undefined;
+  if (payload.fee !== undefined) {
+    if (!isPlainObject(payload.fee)) {
+      throw new OfframpParseError("INVALID_FIELD_TYPE", "sep24_info", 'Expected object for "fee"', "fee");
+    }
+    if (typeof payload.fee.enabled !== "boolean") {
+      throw new OfframpParseError("INVALID_FIELD_TYPE", "sep24_info", 'Expected boolean for "fee.enabled"', "fee.enabled");
+    }
+    fee = {
+      enabled: payload.fee.enabled,
+      ...(typeof payload.fee.authentication_required === "boolean"
+        ? { authentication_required: payload.fee.authentication_required }
+        : {}),
+      ...(typeof payload.fee.description === "string"
+        ? { description: payload.fee.description }
+        : {}),
+    };
+  }
+
+  return {
+    withdraw,
+    ...(deposit ? { deposit } : {}),
+    ...(features ? { features } : {}),
+    ...(fee ? { fee } : {}),
+  };
+}
+
+/**
+ * Parses a SEP-24 `POST /transactions/withdraw/interactive` response.
+ */
+export function parseSep24InteractiveResponse(payload: unknown): Sep24InteractiveResponse {
+  if (!isPlainObject(payload)) {
+    throw new OfframpParseError(
+      "INVALID_PAYLOAD",
+      "sep24_interactive",
+      "SEP-24 interactive response must be an object"
+    );
+  }
+  if (typeof payload.type !== "string" || payload.type.trim().length === 0) {
+    throw new OfframpParseError(
+      payload.type === undefined ? "MISSING_REQUIRED_FIELD" : "INVALID_FIELD_TYPE",
+      "sep24_interactive",
+      'Missing or invalid "type" in SEP-24 interactive response',
+      "type"
+    );
+  }
+  if (typeof payload.id !== "string" || payload.id.trim().length === 0) {
+    throw new OfframpParseError(
+      payload.id === undefined ? "MISSING_REQUIRED_FIELD" : "INVALID_FIELD_TYPE",
+      "sep24_interactive",
+      'Missing or invalid "id" in SEP-24 interactive response',
+      "id"
+    );
+  }
+  if (payload.url === undefined) {
+    throw new OfframpParseError(
+      "MISSING_REQUIRED_FIELD",
+      "sep24_interactive",
+      'Missing required field "url" in SEP-24 interactive response',
+      "url"
+    );
+  }
+  const url = assertHttpsUrl(payload.url, "sep24_interactive", "url");
+
+  return {
+    type: payload.type,
+    url,
+    id: payload.id,
+  };
+}
+
+/**
+ * Parses a SEP-24 `GET /transaction` response, dropping unknown, KYC, and fiat-custody fields.
+ */
+export function parseSep24Transaction(payload: unknown): Sep24Transaction {
+  if (!isPlainObject(payload)) {
+    throw new OfframpParseError(
+      "INVALID_PAYLOAD",
+      "sep24_transaction",
+      "SEP-24 /transaction payload must be an object"
+    );
+  }
+  const rawTx = payload.transaction;
+  if (!isPlainObject(rawTx)) {
+    throw new OfframpParseError(
+      rawTx === undefined ? "MISSING_REQUIRED_FIELD" : "INVALID_FIELD_TYPE",
+      "sep24_transaction",
+      'Missing or invalid "transaction" object in SEP-24 /transaction response',
+      "transaction"
+    );
+  }
+
+  if (typeof rawTx.id !== "string" || rawTx.id.trim().length === 0) {
+    throw new OfframpParseError(
+      rawTx.id === undefined ? "MISSING_REQUIRED_FIELD" : "INVALID_FIELD_TYPE",
+      "sep24_transaction",
+      'Missing or invalid "transaction.id"',
+      "id"
+    );
+  }
+  if (typeof rawTx.status !== "string" || !VALID_SEP24_STATUSES.has(rawTx.status as Sep24TransactionStatus)) {
+    throw new OfframpParseError(
+      rawTx.status === undefined ? "MISSING_REQUIRED_FIELD" : "INVALID_FIELD_TYPE",
+      "sep24_transaction",
+      'Missing or invalid "transaction.status"',
+      "status"
+    );
+  }
+
+  let kind: "withdrawal" | "deposit" | undefined;
+  if (rawTx.kind !== undefined && rawTx.kind !== null) {
+    if (rawTx.kind !== "withdrawal" && rawTx.kind !== "deposit") {
+      throw new OfframpParseError(
+        "INVALID_FIELD_TYPE",
+        "sep24_transaction",
+        'Invalid "transaction.kind"',
+        "kind"
+      );
+    }
+    kind = rawTx.kind;
+  }
+
+  let withdrawMemoType: "text" | "id" | "hash" | undefined;
+  if (rawTx.withdraw_memo_type !== undefined && rawTx.withdraw_memo_type !== null) {
+    if (
+      rawTx.withdraw_memo_type !== "text" &&
+      rawTx.withdraw_memo_type !== "id" &&
+      rawTx.withdraw_memo_type !== "hash"
+    ) {
+      throw new OfframpParseError(
+        "INVALID_FIELD_TYPE",
+        "sep24_transaction",
+        'Invalid "transaction.withdraw_memo_type"',
+        "withdraw_memo_type"
+      );
+    }
+    withdrawMemoType = rawTx.withdraw_memo_type;
+  }
+
+  let moreInfoUrl: string | undefined;
+  if (rawTx.more_info_url !== undefined && rawTx.more_info_url !== null) {
+    moreInfoUrl = assertHttpsUrl(rawTx.more_info_url, "sep24_transaction", "more_info_url");
+  }
+
+  let refunded: boolean | undefined;
+  if (rawTx.refunded !== undefined && rawTx.refunded !== null) {
+    if (typeof rawTx.refunded !== "boolean") {
+      throw new OfframpParseError(
+        "INVALID_FIELD_TYPE",
+        "sep24_transaction",
+        'Expected boolean for "transaction.refunded"',
+        "refunded"
+      );
+    }
+    refunded = rawTx.refunded;
+  }
+
+  return {
+    id: rawTx.id,
+    kind,
+    status: rawTx.status as Sep24TransactionStatus,
+    status_eta: parseOptionalNumber(rawTx.status_eta, "sep24_transaction", "status_eta"),
+    amount_in: parseOptionalAmountString(rawTx.amount_in, "sep24_transaction", "amount_in"),
+    amount_out: parseOptionalAmountString(rawTx.amount_out, "sep24_transaction", "amount_out"),
+    amount_fee: parseOptionalAmountString(rawTx.amount_fee, "sep24_transaction", "amount_fee"),
+    asset_code: parseOptionalString(rawTx.asset_code, "sep24_transaction", "asset_code"),
+    asset_issuer: parseOptionalString(rawTx.asset_issuer, "sep24_transaction", "asset_issuer"),
+    withdraw_anchor_account: parseOptionalString(
+      rawTx.withdraw_anchor_account,
+      "sep24_transaction",
+      "withdraw_anchor_account"
+    ),
+    withdraw_memo: parseOptionalString(rawTx.withdraw_memo, "sep24_transaction", "withdraw_memo"),
+    withdraw_memo_type: withdrawMemoType,
+    stellar_transaction_id: parseOptionalString(
+      rawTx.stellar_transaction_id,
+      "sep24_transaction",
+      "stellar_transaction_id"
+    ),
+    external_transaction_id: parseOptionalString(
+      rawTx.external_transaction_id,
+      "sep24_transaction",
+      "external_transaction_id"
+    ),
+    more_info_url: moreInfoUrl,
+    started_at: parseOptionalString(rawTx.started_at, "sep24_transaction", "started_at"),
+    completed_at: parseOptionalString(rawTx.completed_at, "sep24_transaction", "completed_at"),
+    message: parseOptionalString(rawTx.message, "sep24_transaction", "message"),
+    refunded,
+  };
 }
