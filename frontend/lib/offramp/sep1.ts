@@ -1,6 +1,6 @@
 import { parse as parseToml } from "smol-toml";
 import { validateUrlSync } from "./ssrf.ts";
-import type { AnchorRegistryEntry, DiscoveryResult, DiscoveryState, Sep1Info } from "./types.ts";
+import type { AnchorRegistryEntry, DiscoveryResult, Sep1Info } from "./types.ts";
 
 export interface DiscoverOptions {
   fetchImpl?: typeof fetch;

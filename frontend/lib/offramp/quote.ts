@@ -1,4 +1,4 @@
-import type { AnchorRegistryEntry, AnchorCapability, CapabilityAsset } from "./types.ts";
+import type { AnchorRegistryEntry, AnchorCapability } from "./types.ts";
 
 export type QuoteSource = "sep38" | "fee-schedule";
 

@@ -62,7 +62,7 @@ describe("compareQuotes", () => {
       {
         capabilities: caps,
         sep38BaseUrls: { "a.example": "https://a.example/sep38" },
-        fetchImpl: async (url: any) => {
+        fetchImpl: async (url: string | URL | Request) => {
           if (String(url).includes("a.example")) {
             await new Promise((r) => setTimeout(r, 10000));
           }
@@ -71,7 +71,6 @@ describe("compareQuotes", () => {
         timeoutMs: 50,
       }
     );
-    const a = res.find((r) => r.anchorHomeDomain === "a.example")!;
     // a had sep38 url but timed out; falls back? capability present -> fee-schedule estimate, status ok actually.
     // Without capability fallback would be timeout. Here capability present -> fallback. Check no crash.
     assert.ok(res.length === 2);
