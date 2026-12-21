@@ -1,11 +1,19 @@
 "use server";
 
 import {
+  readApprovedTemplate,
+  readAssetPreflight,
+  readLatestTemplateVersion,
+} from "@/lib/stellar-read";
+
+import {
   fetchStreamIdsPage,
   readAvailable,
   readRefundTarget,
   readStream,
+  readMultisigConfig,
   readStreamPolicy,
+  readTemplatePolicyInputs,
 } from "@/lib/stellar-read";
 import {
   decodePaymentLinkRef,
@@ -13,13 +21,35 @@ import {
   PaymentLinkData,
 } from "@/lib/payment-link";
 import type { StreamView } from "@/lib/stream-types";
+import { defaultDispatcher, dispatchPayrollFundingAlerts } from "@/lib/notifications";
+import type { FundingAlertNotification } from "@/lib/notifications/funding-alerts";
 
 export async function readStreamAction(streamId: string) {
   return readStream(streamId);
 }
 
+/** Sends deduped payroll funding shortfall alerts to opted-in operators (#857). */
+export async function notifyPayrollFundingAction(alerts: FundingAlertNotification[]) {
+  return dispatchPayrollFundingAlerts(defaultDispatcher, alerts);
+}
+
 export async function readAvailableAction(streamId: string) {
   return (await readAvailable(streamId)).toString();
+}
+
+/** Fresh approved-template read for submit-time verification (#789); null fails closed. */
+export async function readApprovedTemplateAction(templateId: number, version: number) {
+  return readApprovedTemplate(templateId, version);
+}
+
+/** Reads the latest approved version for a template id; null when RPC is unavailable. */
+export async function readLatestTemplateVersionAction(templateId: number) {
+  return readLatestTemplateVersion(templateId);
+}
+
+/** Real per-asset preflight (allowlist/balance/trustline); nulls fail closed (#796). */
+export async function readAssetPreflightAction(token: string, sender: string, recipient: string) {
+  return readAssetPreflight(token, sender, recipient);
 }
 
 export async function readRefundTargetAction(streamId: string) {
@@ -36,6 +66,15 @@ export async function fetchStreamIdsPageAction(
 
 export async function readStreamPolicyAction(token?: string) {
   return readStreamPolicy(token);
+}
+
+/** Fail-closed policy inputs for template preflight (#793). */
+export async function readTemplatePolicyAction(token: string) {
+  return readTemplatePolicyInputs(token);
+}
+
+export async function readMultisigConfigAction(address: string) {
+  return readMultisigConfig(address);
 }
 
 export interface PaymentLinkResolution {
@@ -91,4 +130,10 @@ export async function createPaymentLinkAction(
     streamId,
     recipient,
   });
+}
+
+/** Read-only approved-template gallery snapshot (#792); degrades labelled. */
+export async function readTemplateGalleryAction() {
+  const { readTemplateGallery } = await import("@/lib/stellar-read");
+  return readTemplateGallery();
 }

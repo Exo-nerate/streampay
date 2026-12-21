@@ -7,7 +7,7 @@ _streampay() {
   for ((i = 2; i < CURRENT; i++)); do
     w=${words[i]}
     case $w in
-      (--contract|--network|--rpc-url|--passphrase|--signer|--source|--key-file|--secret-env|--password-env|--signed-xdr|--token|--recipient|--deposit|--days|--stream-id|--amount|--interval|--out) ((i++)); continue ;;
+      (--contract|--network|--rpc-url|--passphrase|--signer|--source|--key-file|--secret-env|--password-env|--signed-xdr|--profile|--config|--idempotency-key|--idempotency-journal|--token|--recipient|--deposit|--days|--stream-id|--amount|--interval|--out|--unset|--manifest|--confirm|--checkpoint|--spec|--kind|--name|--diff) ((i++)); continue ;;
       (-*) continue ;;
     esac
     if [[ -z $cmd ]]; then cmd=$w; elif [[ -z $sub ]]; then sub=$w; fi
@@ -16,15 +16,16 @@ _streampay() {
   case $prev in
     (--network) compadd -- testnet mainnet; return ;;
     (--signer) compadd -- env file ledger; return ;;
-    (--key-file|--signed-xdr|--out) _files; return ;;
-    (--contract|--rpc-url|--passphrase|--source|--secret-env|--password-env|--token|--recipient|--deposit|--days|--stream-id|--amount|--interval) return 1 ;;
+    (--kind) compadd -- function error event; return ;;
+    (--key-file|--signed-xdr|--config|--idempotency-journal|--out|--manifest|--checkpoint|--spec|--diff) _files; return ;;
+    (--contract|--rpc-url|--passphrase|--source|--secret-env|--password-env|--profile|--idempotency-key|--token|--recipient|--deposit|--days|--stream-id|--amount|--interval|--unset|--confirm|--name) return 1 ;;
   esac
 
-  opts=(--contract --network --rpc-url --passphrase --signer --source --key-file --secret-env --password-env --dry-run --signed-xdr --json --help)
+  opts=(--contract --network --rpc-url --passphrase --signer --source --key-file --secret-env --password-env --dry-run --signed-xdr --profile --config --idempotency-key --idempotency-journal --idempotency-allow-expired --json --help)
   case $cmd in
     ("")
       if [[ $cur != -* ]]; then
-        compadd -- create withdraw cancel top-up claim-all status get key completion help
+        compadd -- create withdraw cancel top-up claim-all status get tui key profile completion batch abi help
         return
       fi
       ;;
@@ -35,6 +36,7 @@ _streampay() {
     (claim-all) ;;
     (status) opts+=(--stream-id --watch --interval) ;;
     (get) opts+=(--stream-id --watch --interval) ;;
+    (tui) opts+=(--recipient --interval) ;;
     (key)
       if [[ -z $sub && $cur != -* ]]; then
         compadd -- encrypt
@@ -44,12 +46,28 @@ _streampay() {
         (encrypt) opts+=(--out --force) ;;
       esac
       ;;
+    (profile)
+      if [[ -z $sub && $cur != -* ]]; then
+        compadd -- list show set remove use resolve
+        return
+      fi
+      case $sub in
+        (list) opts+=() ;;
+        (show) opts+=() ;;
+        (set) opts+=(--unset) ;;
+        (remove) opts+=() ;;
+        (use) opts+=() ;;
+        (resolve) opts+=() ;;
+      esac
+      ;;
     (completion)
       if [[ -z $sub && $cur != -* ]]; then
-        compadd -- bash zsh fish
+        compadd -- bash zsh fish powershell
         return
       fi
       ;;
+    (batch) opts+=(--manifest --confirm --checkpoint) ;;
+    (abi) opts+=(--spec --kind --name --diff) ;;
     (help) ;;
   esac
   compadd -- $opts

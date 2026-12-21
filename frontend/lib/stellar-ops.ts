@@ -67,6 +67,33 @@ export function buildCreateStreamOperationForDays(
   );
 }
 
+/**
+ * Instantiate an approved template (#566/#792) on the stream-admin
+ * contract (templates moved there for the core Wasm-size budget): the
+ * contract reads the locked token/duration/cancelable/oracle fields and
+ * deposit bounds from the pinned template itself and records lineage, so
+ * none of them are caller-supplied here.
+ */
+export function buildInstantiateTemplateOperation(
+  adminContractId: string,
+  templateId: number,
+  templateVersion: number,
+  sender: string,
+  recipient: string,
+  deposit: string,
+  startTime: bigint
+): xdr.Operation {
+  return new Contract(adminContractId).call(
+    "instantiate_template",
+    u32(templateId),
+    u32(templateVersion),
+    scAddr(sender),
+    scAddr(recipient),
+    i128(deposit),
+    u64(startTime)
+  );
+}
+
 export function buildWithdrawOperation(
   contractId: string,
   streamId: string,
@@ -98,30 +125,49 @@ export function buildCancelStreamOperation(
   );
 }
 
-export function pageBoundsScVal(bounds?: { offset: number; limit: number }): xdr.ScVal {
-  if (!bounds) {
-    return xdr.ScVal.scvVoid();
-  }
-  return xdr.ScVal.scvMap([
-    new xdr.ScMapEntry({
-      key: xdr.ScVal.scvSymbol("limit"),
-      val: u32(bounds.limit),
-    }),
-    new xdr.ScMapEntry({
-      key: xdr.ScVal.scvSymbol("offset"),
-      val: u32(bounds.offset),
-    }),
-  ]);
-}
-
-export function buildWithdrawAllOperation(
+/** Sender-only pause (#853 bulk pause/resume off-chain orchestration). */
+export function buildPauseStreamOperation(
   contractId: string,
-  recipient: string,
-  pageBounds?: { offset: number; limit: number }
+  sender: string,
+  streamId: string
 ): xdr.Operation {
   return new Contract(contractId).call(
-    "withdraw_all",
+    "pause_stream",
+    scAddr(sender),
+    u64(streamId)
+  );
+}
+
+/** Sender-only resume (#853 bulk pause/resume off-chain orchestration). */
+export function buildResumeStreamOperation(
+  contractId: string,
+  sender: string,
+  streamId: string
+): xdr.Operation {
+  return new Contract(contractId).call(
+    "resume_stream",
+    scAddr(sender),
+    u64(streamId)
+  );
+}
+
+/**
+ * Builds a `withdraw_many` call on the stream-admin contract (#441):
+ * claims the accrued balance of several streams in one transaction, one
+ * entry per id, in request order. `strict=false` keeps partial success
+ * (the call settles what it can and reports the rest per entry); `true`
+ * reverts the whole call on any per-entry rejection.
+ */
+export function buildWithdrawManyOperation(
+  adminContractId: string,
+  recipient: string,
+  streamIds: (string | number | bigint)[],
+  strict: boolean
+): xdr.Operation {
+  return new Contract(adminContractId).call(
+    "withdraw_many",
     scAddr(recipient),
-    pageBoundsScVal(pageBounds)
+    xdr.ScVal.scvVec(streamIds.map((id) => u64(id))),
+    nativeToScVal(strict)
   );
 }

@@ -26,6 +26,7 @@ StreamPay is a non-custodial, linear streaming payment protocol on the Stellar n
 2. A Next.js web application (`frontend/`).
 3. An operational TTL and rent monitoring service (`infra/ttl-sentinel/`).
 4. Governed release and rehearsal automation (`scripts/`, `.github/workflows/`).
+5. An event indexer service (`indexer/`) that projects contract events into SQLite and serves the query API.
 
 This handbook defines the non-code responsibilities required to keep StreamPay online, secure, and reproducible:
 - Managing cryptographic keys, secrets, and environment variables.
@@ -142,6 +143,20 @@ flowchart TD
 | **Freighter Wallet Extension / Horizon API** | Signature acquisition in frontend (`[VERIFIED: frontend/lib/stellar.ts:148-150]`) | Transaction submission | "Freighter not detected" or wallet popup fails to open | Verify extension version in browser; test basic keypair generation in CLI | Stellar Foundation / Freighter repo | Sign and submit transactions manually via Stellar Laboratory or Stellar CLI |
 | **Testnet Friendbot (`friendbot.stellar.org`)** | Testnet deployment scripts (`[VERIFIED: scripts/deploy_testnet.sh:45-47]`) and canary smoke stream setup | CI rehearsal workflows (`rehearsal.yml`) and local testnet testing | Scripts fail with `502 Bad Gateway` or curl timeout | Run `curl -sf "https://friendbot.stellar.org?addr=<ADDR>"` | On-Call Maintainer / Stellar Status | Use existing pre-funded testnet accounts or wait for testnet reset; mock mode (`--mock`) in `scripts/canary_check.sh` allows offline verification |
 | **GitHub Actions Service** | Promotion pipeline (`promote.yml`), CI gates (`ci.yml`), release drafts (`release.yml`) | Automated deployments, dependency audit gates, merge verification | PR checks hang; promotion workflow cannot run | Check `www.githubstatus.com` | GitHub Support / Maintainers | Execute release gates locally using `scripts/release_gates.sh` and deploy using CLI script `scripts/deploy_contract.sh` (`[VERIFIED: docs/DEPLOY_PIPELINE.md:13-20]`) |
+
+---
+
+### 3.3 Indexer Service Operations
+
+The event indexer (`indexer/`) is operated separately from the release pipeline:
+it polls Soroban RPC, keeps its own SQLite cursor in `DATABASE_PATH`, and runs a
+transactional outbox for downstream consumers. Its configuration (every env
+var), initial backfill from a chosen ledger, catch-up after downtime, dead-letter
+replay and shutdown/drain semantics are documented in
+[docs/INDEXER_OPERATIONS.md](./INDEXER_OPERATIONS.md), with the delivery contract
+in [docs/OUTBOX.md](./OUTBOX.md) and the ingestion design in
+[docs/INDEXER_INGEST.md](./INDEXER_INGEST.md). Alert runbooks for the outbox are
+in §5 of [docs/RUNBOOK.md](./RUNBOOK.md#5-transactional-outbox-alerts).
 
 ---
 
@@ -486,3 +501,45 @@ This section details how every section of this handbook was verified against the
 ## 10. Changelog
 
 - **2026-10-15 (v1.0.0)**: Initial operations handbook compiled for second maintainers against commit `0846c879db1312d4a08bbf7099349822fc66ced4`. Integrated on-call ping tooling (`scripts/oncall/`, `.github/workflows/oncall-ping.yml`), Dependabot incident post-mortem, and bus-factor release checklists.
+
+---
+
+## 11. Off-Ramp Reconciliation & Audit Trail Operations
+
+StreamPay is **anchor-agnostic** and **non-custodial**: it never holds fiat, never collects or stores KYC/bank details, and never custodies user funds during off-ramp flows. Reconciliation (`reconciler/src/offramp/` and `indexer/src/offramp/`) joins four independent legs into one auditable record:
+1. **Stream claim** (`withdrawn` event from `indexer/src/store.ts`)
+2. **Off-ramp tracking record** (anchor domain + SEP transaction ID + expected amount + stated fee)
+3. **Stellar payment** (tx hash, memo, amount, asset)
+4. **Anchor status history & fiat settlement reference** (opaque non-PII `fiatSettlementRef`)
+
+### 11.1 Break Types & Triage Severity
+
+| Break Type | Default Severity (Rank) | Meaning & Action |
+|---|---|---|
+| `paid_but_anchor_unknown` | `critical` (1) | Stellar payment exists, but anchor has no matching transaction. Verify memo & anchor API status immediately. |
+| `duplicate_payment` | `critical` (1) | Multiple Stellar payments map to one anchor transaction. Links both payment tx hashes as evidence. |
+| `claimed_but_never_initiated` | `high` (2) | Stream claim occurred without a corresponding off-ramp initiation. |
+| `amount_mismatch` | `high` (2) | Paid vs. anchor `amountIn` differs beyond stated fee + tolerance. Links both payment and anchor evidence. |
+| `refunded_but_not_recorded` | `high` (2) | Anchor reported `refunded` (or refund payment observed) while tracking record lacks `refundedRecorded`. |
+| `stale_non_terminal` | `medium` (3) | Anchor transaction remained in a non-terminal state beyond threshold (default 24h). |
+
+### 11.2 Operator Endpoints & Filters
+
+All off-ramp routes are **fail-closed**: they require `INDEXER_OFFRAMP_API_KEY`
+(or `INDEXER_API_ADMIN_TOKEN`, or a scoped `operator:admin` API key when
+`INDEXER_API_KEYS_ENABLED=1`) as `Authorization: Bearer <key>` / `x-api-key`.
+With no key configured every route returns `503 offramp_not_configured`;
+a wrong key returns `401`. There is no unauthenticated mode.
+
+Data is **not auto-sourced from any anchor**: operators (or an anchor-status
+poller they run) push legs via `POST /api/offramp/ingest` with
+`{records, payments, anchorStatuses}` arrays. Until something is ingested,
+`POST /api/offramp/reconcile` and the audit export return
+`503 offramp_no_data` instead of a fake zero success; list responses carry
+an `ingestion` count block so empty state is explicit.
+
+- **Breaks list**: `GET /api/offramp/breaks?anchor=<domain>&asset=<code >&min_age_ms=<ms>&type=<type>&severity=<sev>`
+- **Reconciled records & leg-by-leg timeline**: `GET /api/offramp/records` and `GET /api/offramp/records/:id`
+- **Trigger reconciliation pass (idempotent)**: `POST /api/offramp/reconcile`
+- **Audit trail export**: `GET /api/offramp/audit/export?format=json|csv` (returns `X-StreamPay-Content-Hash` SHA-256 header; amounts rendered in both smallest-units and decimal; runtime schema assertion blocks any KYC/bank/PII fields).
+

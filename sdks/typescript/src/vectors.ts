@@ -18,11 +18,18 @@ import {
   contractErrorName,
   decodeGetStreamResult,
   decodeStreamPayEvent,
+  decodeWithdrawEntry,
   type StreamPayEvent,
 } from "./generated.js";
 
 export type Canonical = unknown;
 
+interface VectorStep {
+  stateBefore: string;
+  transactionEnvelopeXdr: string;
+  resultXdr: string;
+  eventsXdr: string[];
+}
 interface VectorFile {
   schema: string;
   name: string;
@@ -30,6 +37,8 @@ interface VectorFile {
   transactionEnvelopeXdr: string;
   resultXdr: string;
   eventsXdr: string[];
+  preconditions?: string[];
+  steps?: VectorStep[];
   expected?: Canonical;
 }
 
@@ -68,13 +77,23 @@ function canonicalValue(value: xdr.ScVal, type: string): Canonical {
     const inner = type.slice(4);
     const native = scValToNative(value);
     if (!Array.isArray(native)) throw new Error(`${type}: expected an array`);
-    // Re-decode each element through its ScVal counterpart is not necessary:
-    // integers are the only vector type today.
     return native.map((item) => {
+      if (inner === "WithdrawEntry") {
+        const decoded = decodeWithdrawEntry(item);
+        return {
+          stream_id: decoded.streamId.toString(),
+          amount: decoded.amount.toString(),
+          code: String(decoded.code),
+        };
+      }
       if (inner === "u64" || inner === "i128") return String(item);
       if (inner === "address") return asString(item, inner);
       throw new Error(`unsupported vec element type ${inner}`);
     });
+  }
+  if (type.startsWith("option:")) {
+    const native = scValToNative(value);
+    return native === undefined ? null : native;
   }
   const native = scValToNative(value);
   switch (type) {
@@ -119,6 +138,20 @@ function canonicalEvent(event: StreamPayEvent): Canonical {
           withdrawn_total: event.withdrawnTotal.toString(),
         },
       };
+    case "BatchWithdrawSummary":
+      return {
+        ...base,
+        topics: { recipient: event.recipient },
+        data: {
+          settled: event.settled.map((outcome) => ({
+            stream_id: outcome.streamId.toString(),
+            amount: outcome.amount.toString(),
+          })),
+          total: event.total.toString(),
+          requested: String(event.requested),
+          skipped: String(event.skipped),
+        },
+      };
     case "StreamCancelled":
       return {
         ...base,
@@ -128,6 +161,18 @@ function canonicalEvent(event: StreamPayEvent): Canonical {
           recipient_amount: event.recipientAmount.toString(),
           sender_amount: event.senderAmount.toString(),
         },
+      };
+    case "StreamPaused":
+      return {
+        ...base,
+        topics: { stream_id: event.streamId.toString() },
+        data: { paused_at: event.pausedAt.toString() },
+      };
+    case "StreamResumed":
+      return {
+        ...base,
+        topics: { stream_id: event.streamId.toString() },
+        data: { new_end_time: event.newEndTime.toString() },
       };
     case "StreamToppedUp":
       return {
@@ -184,8 +229,19 @@ function canonicalEvent(event: StreamPayEvent): Canonical {
   }
 }
 
-/** Decodes one vector into `{ transaction, result, events }`. */
+/** Decodes one vector; sequence vectors decode every step in order. */
 export function decodeVector(vector: VectorFile): Canonical {
+  if (vector.steps !== undefined && vector.steps.length > 0) {
+    const expectedSteps = (vector.expected as { steps: Array<{ stateAfter: string }> }).steps;
+    return {
+      preconditions: vector.preconditions ?? [],
+      steps: vector.steps.map((step, index) => ({
+        stateBefore: step.stateBefore,
+        ...(decodeVector({ ...vector, ...step, steps: [] }) as object),
+        stateAfter: expectedSteps[index]?.stateAfter,
+      })),
+    };
+  }
   const tx = TransactionBuilder.fromXDR(vector.transactionEnvelopeXdr, Networks.TESTNET);
   const envelopeJson = JSON.parse(JSON.stringify(tx.toEnvelope())) as {
     tx: {

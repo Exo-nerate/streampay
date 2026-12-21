@@ -1,198 +1,285 @@
-import { parse as parseToml } from "smol-toml";
-import { validateUrlSync } from "./ssrf.ts";
-import type { AnchorRegistryEntry, DiscoveryResult, Sep1Info } from "./types.ts";
+import { assertHttpsUrl, OfframpParseError } from "./errors.ts";
 
-export interface DiscoverOptions {
-  fetchImpl?: typeof fetch;
-  timeoutMs?: number;
-  maxBytes?: number;
-  maxRedirects?: number;
-  now?: () => number;
+export interface Sep1Currency {
+  code?: string;
+  issuer?: string;
+  status?: string;
 }
 
-const DEFAULT_TIMEOUT = 10000;
-const DEFAULT_MAX_BYTES = 64 * 1024;
-const DEFAULT_MAX_REDIRECTS = 5;
-
-function registrableDomain(host: string): string {
-  // Simple: last two labels. Good enough for validation posture.
-  const parts = host.toLowerCase().split(".").filter(Boolean);
-  if (parts.length <= 2) return parts.join(".");
-  return parts.slice(-2).join(".");
+export interface Sep1TomlResult {
+  version?: string;
+  networkPassphrase?: string;
+  accounts?: string[];
+  transferServer?: string;
+  transferServerSep24?: string;
+  webAuthEndpoint?: string;
+  signingKey?: string;
+  currencies: Sep1Currency[];
 }
 
-function isAllowedHost(host: string, homeDomain: string, allowed: string[]): boolean {
-  const home = homeDomain.toLowerCase();
-  const h = host.toLowerCase();
-  if (h === home || h.endsWith("." + home)) return true;
-  if (registrableDomain(h) === registrableDomain(home)) return true;
-  return allowed.some((d) => {
-    const dd = d.toLowerCase();
-    return h === dd || h.endsWith("." + dd) || registrableDomain(h) === registrableDomain(dd);
-  });
-}
-
-function ensureHttps(url: string): boolean {
-  try {
-    return new URL(url).protocol === "https:";
-  } catch {
-    return false;
-  }
-}
-
-export async function discoverSep1(
-  entry: AnchorRegistryEntry,
-  opts: DiscoverOptions = {}
-): Promise<DiscoveryResult> {
-  const fetchImpl = opts.fetchImpl ?? fetch;
-  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT;
-  const maxBytes = opts.maxBytes ?? DEFAULT_MAX_BYTES;
-  const maxRedirects = opts.maxRedirects ?? DEFAULT_MAX_REDIRECTS;
-  const now = opts.now ?? Date.now;
-
-  const homeDomain = entry.homeDomain.trim().toLowerCase();
-  let currentUrl = `https://${homeDomain}/.well-known/stellar.toml`;
-
-  // initial SSRF check
-  const initialCheck = validateUrlSync(currentUrl);
-  if (!initialCheck.safe) {
-    return { state: { status: "ssrf_blocked", reason: initialCheck.reason ?? "blocked" }, fetchedAt: now() };
-  }
-
-  let response: Response | null = null;
-  let redirects = 0;
-  while (true) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    let res: Response;
-    try {
-      res = await fetchImpl(currentUrl, { redirect: "manual", signal: controller.signal });
-    } catch (err: unknown) {
-      clearTimeout(timer);
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.toLowerCase().includes("abort")) {
-        return { state: { status: "timeout", reason: "request timed out" }, fetchedAt: now() };
-      }
-      return { state: { status: "unreachable", reason: msg }, fetchedAt: now() };
+function stripTomlComment(line: string): string {
+  let quote: '"' | "'" | null = null;
+  let escaped = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (escaped) {
+      escaped = false;
+      continue;
     }
-    clearTimeout(timer);
+    if (ch === "\\" && quote === '"') {
+      escaped = true;
+      continue;
+    }
+    if (quote === null && (ch === '"' || ch === "'")) {
+      quote = ch;
+      continue;
+    }
+    if (quote === ch) {
+      quote = null;
+      continue;
+    }
+    if (quote === null && ch === "#") {
+      return line.slice(0, i);
+    }
+  }
+  if (quote !== null) {
+    throw new OfframpParseError(
+      "INVALID_TOML",
+      "sep1",
+      "Unterminated string literal in stellar.toml"
+    );
+  }
+  return line;
+}
 
-    if (res.status >= 300 && res.status < 400) {
-      const loc = res.headers.get("location");
-      if (!loc) {
-        return { state: { status: "unreachable", reason: "redirect without Location" }, fetchedAt: now() };
+type TomlValue = string | number | boolean | string[];
+
+function parseTomlArray(raw: string): string[] {
+  const inner = raw.slice(1, -1).trim();
+  if (inner.length === 0) return [];
+  const items: string[] = [];
+  let current = "";
+  let quote: '"' | "'" | null = null;
+  let escaped = false;
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i];
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && quote === '"') {
+      current += ch;
+      escaped = true;
+      continue;
+    }
+    if (quote === null && (ch === '"' || ch === "'")) {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (quote === ch) {
+      quote = null;
+      current += ch;
+      continue;
+    }
+    if (quote === null && ch === ",") {
+      const token = current.trim();
+      if (token.length > 0) {
+        items.push(String(parseTomlValue(token)));
       }
-      if (redirects >= maxRedirects) {
-        return { state: { status: "unreachable", reason: "too many redirects" }, fetchedAt: now() };
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  if (quote !== null) {
+    throw new OfframpParseError("INVALID_TOML", "sep1", "Unterminated string in TOML array");
+  }
+  const tail = current.trim();
+  if (tail.length > 0) {
+    items.push(String(parseTomlValue(tail)));
+  }
+  return items;
+}
+
+function parseTomlValue(raw: string): TomlValue {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    throw new OfframpParseError("INVALID_TOML", "sep1", "Empty value in stellar.toml");
+  }
+  if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+    return parseTomlArray(trimmed);
+  }
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    if (trimmed.length < 2) {
+      throw new OfframpParseError(
+        "INVALID_TOML",
+        "sep1",
+        "Unterminated quoted value in stellar.toml"
+      );
+    }
+    return trimmed.slice(1, -1);
+  }
+  if (trimmed.startsWith('"') || trimmed.startsWith("'")) {
+    throw new OfframpParseError(
+      "INVALID_TOML",
+      "sep1",
+      "Unterminated quoted value in stellar.toml"
+    );
+  }
+  if (trimmed === "true") return true;
+  if (trimmed === "false") return false;
+  if (/^-?\d+(\.\d+)?$/.test(trimmed)) return Number(trimmed);
+  if (/^[A-Za-z0-9_.:/-]+$/.test(trimmed)) return trimmed;
+  throw new OfframpParseError(
+    "INVALID_TOML",
+    "sep1",
+    `Invalid unquoted TOML value: ${trimmed}`
+  );
+}
+
+/**
+ * Parses a SEP-1 `stellar.toml` payload, validating HTTPS endpoints and dropping unknown keys.
+ */
+export function parseStellarToml(tomlText: string): Sep1TomlResult {
+  if (typeof tomlText !== "string") {
+    throw new OfframpParseError("INVALID_PAYLOAD", "sep1", "stellar.toml must be a string");
+  }
+
+  const root: Record<string, TomlValue> = {};
+  const currencies: Sep1Currency[] = [];
+  let currentSection: "root" | "currency" | "other" = "root";
+  let currentCurrency: Sep1Currency | null = null;
+
+  let pendingKey: string | null = null;
+  let pendingArrayLines: string[] = [];
+
+  const assignValue = (key: string, value: TomlValue) => {
+    if (currentSection === "root") {
+      root[key] = value;
+    } else if (currentSection === "currency" && currentCurrency) {
+      if (key === "code" && typeof value === "string") currentCurrency.code = value;
+      if (key === "issuer" && typeof value === "string") currentCurrency.issuer = value;
+      if (key === "status" && typeof value === "string") currentCurrency.status = value;
+    }
+  };
+
+  const lines = tomlText.split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = stripTomlComment(rawLine).trim();
+    if (line.length === 0) continue;
+
+    if (pendingKey !== null) {
+      pendingArrayLines.push(line);
+      if (line.endsWith("]")) {
+        const value = parseTomlValue(pendingArrayLines.join(" "));
+        assignValue(pendingKey, value);
+        pendingKey = null;
+        pendingArrayLines = [];
       }
-      let next: URL;
-      try {
-        next = new URL(loc, currentUrl);
-      } catch {
-        return { state: { status: "invalid_url", reason: "bad redirect target" }, fetchedAt: now() };
-      }
-      if (next.protocol !== "https:") {
-        return { state: { status: "invalid_url", reason: "redirect not HTTPS" }, fetchedAt: now() };
-      }
-      const check = validateUrlSync(next.toString());
-      if (!check.safe) {
-        return { state: { status: "ssrf_blocked", reason: check.reason ?? "blocked" }, fetchedAt: now() };
-      }
-      currentUrl = next.toString();
-      redirects += 1;
       continue;
     }
 
-    response = res;
-    break;
-  }
-
-  if (!response) {
-    return { state: { status: "unreachable", reason: "no response" }, fetchedAt: now() };
-  }
-
-  if (!response.ok) {
-    return { state: { status: "unreachable", reason: `HTTP ${response.status}` }, fetchedAt: now() };
-  }
-
-  // size cap
-  const contentLength = response.headers.get("content-length");
-  if (contentLength && parseInt(contentLength, 10) > maxBytes) {
-    return { state: { status: "oversized", reason: "response too large" }, fetchedAt: now() };
-  }
-
-  let text: string;
-  try {
-    text = await response.text();
-  } catch (err: unknown) {
-    return { state: { status: "unreachable", reason: err instanceof Error ? err.message : String(err) }, fetchedAt: now() };
-  }
-  if (text.length > maxBytes) {
-    return { state: { status: "oversized", reason: "response too large" }, fetchedAt: now() };
-  }
-
-  // parse TOML
-  let parsed: Record<string, unknown>;
-  try {
-    parsed = parseToml(text) as Record<string, unknown>;
-  } catch (err: unknown) {
-    return { state: { status: "malformed_toml", reason: err instanceof Error ? err.message : String(err) }, fetchedAt: now() };
-  }
-  if (!parsed || typeof parsed !== "object") {
-    return { state: { status: "malformed_toml", reason: "empty/invalid toml" }, fetchedAt: now() };
-  }
-
-  const allowed = entry.allowedDomains ?? [];
-  const transfer = (parsed.TRANSFER_SERVER_SEP0024 ?? parsed.transfer_server_sep0024) as string | undefined;
-  const webAuth = (parsed.WEB_AUTH_ENDPOINT ?? parsed.web_auth_endpoint) as string | undefined;
-  const signingKey = (parsed.SIGNING_KEY ?? parsed.signing_key) as string | undefined;
-  const currenciesRaw = (parsed.CURRENCIES ?? parsed.currencies) as unknown;
-  const currencies: string[] = Array.isArray(currenciesRaw)
-    ? currenciesRaw.map((c) => String(c))
-    : typeof currenciesRaw === "string"
-      ? [currenciesRaw]
-      : [];
-
-  // validate endpoints
-  if (transfer !== undefined && typeof transfer === "string") {
-    if (!ensureHttps(transfer)) {
-      return { state: { status: "invalid_url", reason: "TRANSFER_SERVER_SEP0024 must be HTTPS" }, fetchedAt: now() };
-    }
-    try {
-      const u = new URL(transfer);
-      if (!isAllowedHost(u.hostname, homeDomain, allowed)) {
-        return { state: { status: "invalid_url", reason: "endpoint host not allowed" }, fetchedAt: now() };
+    if (line.startsWith("[[") && line.endsWith("]]")) {
+      const name = line.slice(2, -2).trim();
+      if (name === "CURRENCIES") {
+        currentSection = "currency";
+        currentCurrency = {};
+        currencies.push(currentCurrency);
+      } else {
+        currentSection = "other";
+        currentCurrency = null;
       }
-    } catch {
-      return { state: { status: "invalid_url", reason: "bad transfer server URL" }, fetchedAt: now() };
+      continue;
     }
-  }
-  if (webAuth !== undefined && typeof webAuth === "string") {
-    if (!ensureHttps(webAuth)) {
-      return { state: { status: "invalid_url", reason: "WEB_AUTH_ENDPOINT must be HTTPS" }, fetchedAt: now() };
+
+    if (line.startsWith("[") && line.endsWith("]")) {
+      currentSection = "other";
+      currentCurrency = null;
+      continue;
     }
-    try {
-      const u = new URL(webAuth);
-      if (!isAllowedHost(u.hostname, homeDomain, allowed)) {
-        return { state: { status: "invalid_url", reason: "endpoint host not allowed" }, fetchedAt: now() };
-      }
-    } catch {
-      return { state: { status: "invalid_url", reason: "bad web auth URL" }, fetchedAt: now() };
+
+    const eqIdx = line.indexOf("=");
+    if (eqIdx <= 0) {
+      throw new OfframpParseError(
+        "INVALID_TOML",
+        "sep1",
+        `Malformed line in stellar.toml: ${line}`
+      );
     }
+
+    const key = line.slice(0, eqIdx).trim();
+    if (!/^[A-Za-z0-9_]+$/.test(key)) {
+      throw new OfframpParseError("INVALID_TOML", "sep1", `Invalid key "${key}" in stellar.toml`);
+    }
+    const rawVal = line.slice(eqIdx + 1).trim();
+    if (rawVal.startsWith("[") && !rawVal.endsWith("]")) {
+      pendingKey = key;
+      pendingArrayLines = [rawVal];
+      continue;
+    }
+
+    const value = parseTomlValue(rawVal);
+    assignValue(key, value);
   }
 
-  if (!transfer) {
-    return { state: { status: "missing_sep24", reason: "no TRANSFER_SERVER_SEP0024" }, fetchedAt: now() };
+  if (pendingKey !== null) {
+    throw new OfframpParseError(
+      "INVALID_TOML",
+      "sep1",
+      `Unterminated multi-line array for "${pendingKey}" in stellar.toml`
+    );
   }
 
-  const info: Sep1Info = {
-    homeDomain: entry.homeDomain,
-    transferServerSep24: typeof transfer === "string" ? transfer : undefined,
-    webAuthEndpoint: typeof webAuth === "string" ? webAuth : undefined,
-    signingKey: typeof signingKey === "string" ? signingKey : undefined,
-    currencies,
-    raw: parsed,
+  const readOptionalString = (key: string): string | undefined => {
+    const val = root[key];
+    if (val === undefined) return undefined;
+    if (typeof val !== "string") {
+      throw new OfframpParseError(
+        "INVALID_FIELD_TYPE",
+        "sep1",
+        `Expected string for "${key}"`,
+        key
+      );
+    }
+    return val;
   };
 
-  return { state: { status: "ok" }, info, fetchedAt: now() };
+  const transferServer = readOptionalString("TRANSFER_SERVER");
+  const transferServerSep24 = readOptionalString("TRANSFER_SERVER_SEP0024");
+  const webAuthEndpoint = readOptionalString("WEB_AUTH_ENDPOINT");
+
+  if (transferServer !== undefined) {
+    assertHttpsUrl(transferServer, "sep1", "TRANSFER_SERVER");
+  }
+  if (transferServerSep24 !== undefined) {
+    assertHttpsUrl(transferServerSep24, "sep1", "TRANSFER_SERVER_SEP0024");
+  }
+  if (webAuthEndpoint !== undefined) {
+    assertHttpsUrl(webAuthEndpoint, "sep1", "WEB_AUTH_ENDPOINT");
+  }
+
+  const accountsVal = root["ACCOUNTS"];
+  let accounts: string[] | undefined;
+  if (accountsVal !== undefined) {
+    if (!Array.isArray(accountsVal)) {
+      throw new OfframpParseError("INVALID_FIELD_TYPE", "sep1", 'Expected array for "ACCOUNTS"', "ACCOUNTS");
+    }
+    accounts = accountsVal;
+  }
+
+  return {
+    version: readOptionalString("VERSION"),
+    networkPassphrase: readOptionalString("NETWORK_PASSPHRASE"),
+    ...(accounts ? { accounts } : {}),
+    transferServer,
+    transferServerSep24,
+    webAuthEndpoint,
+    signingKey: readOptionalString("SIGNING_KEY"),
+    currencies,
+  };
 }

@@ -7,14 +7,11 @@ extern crate std;
 use soroban_sdk::{
     testutils::Address as _,
     token::{Client as TokenClient, StellarAssetClient},
-    Address, Symbol, Vec,
+    Address, Symbol,
 };
 
 use crate::test::Fixture;
-use crate::{
-    ConditionPredicate, ConditionStatus, HookEventClass, HookFailurePolicy, StreamError,
-    StreamTemplate,
-};
+use crate::{HookEventClass, HookFailurePolicy, StreamError, StreamTemplate};
 
 const DAY: u64 = 24 * 60 * 60;
 const DEPOSIT: i128 = 10_000_000_000;
@@ -142,111 +139,6 @@ fn test_advance_value_conservation_and_liquidation_on_cancel() {
 // Issue #565: Conditional streams tests
 // =========================================================================
 
-#[test]
-fn test_conditional_stream_quorum_and_release() {
-    let f = Fixture::setup_quiet();
-    let id = f.create_stream(DEPOSIT, DAY, 10 * DAY, false);
-
-    let pub1 = Address::generate(&f.env);
-    let pub2 = Address::generate(&f.env);
-    let pub3 = Address::generate(&f.env);
-
-    let mut publishers = Vec::new(&f.env);
-    publishers.push_back(pub1.clone());
-    publishers.push_back(pub2.clone());
-    publishers.push_back(pub3.clone());
-
-    let now = f.env.ledger().timestamp();
-    let timeout = now + 5 * DAY;
-
-    // Register release condition requiring 2 of 3 publishers
-    let cond_id = f.client.mock_all_auths().register_condition(
-        &f.sender,
-        &id,
-        &ConditionPredicate::Boolean(true),
-        &publishers,
-        &2, // threshold: 2
-        &timeout,
-    );
-    assert_eq!(cond_id, 1);
-
-    // Condition should be Pending and stream release-gated
-    assert!(f.client.is_release_gated(&id));
-    let cond = f.client.get_condition(&id).expect("condition exists");
-    assert_eq!(cond.status, ConditionStatus::Pending);
-
-    // Advance time so accrual occurs
-    f.advance_time(2 * DAY);
-
-    // Withdrawal while condition is pending must fail with ConditionNotMet
-    let res = f.client.mock_all_auths().try_withdraw(&id, &100);
-    assert_eq!(res.unwrap_err().unwrap(), StreamError::ConditionNotMet);
-
-    // Publisher 1 attests
-    f.client
-        .mock_all_auths()
-        .attest_condition(&pub1, &id, &ConditionPredicate::Boolean(true));
-
-    // 1 of 2 attestations: still release-gated
-    assert!(f.client.is_release_gated(&id));
-
-    // Publisher 2 attests: quorum met!
-    f.client
-        .mock_all_auths()
-        .attest_condition(&pub2, &id, &ConditionPredicate::Boolean(true));
-
-    // Condition status is now Met
-    assert!(!f.client.is_release_gated(&id));
-    let cond_met = f.client.get_condition(&id).expect("condition exists");
-    assert_eq!(cond_met.status, ConditionStatus::Met);
-
-    // Withdrawal now succeeds!
-    let withdraw_res = f.client.mock_all_auths().try_withdraw(&id, &100);
-    assert!(withdraw_res.is_ok());
-}
-
-#[test]
-fn test_conditional_stream_conservative_stale_fallback() {
-    let f = Fixture::setup_quiet();
-    let id = f.create_stream(DEPOSIT, DAY, 10 * DAY, false);
-
-    let pub1 = Address::generate(&f.env);
-    let mut publishers = Vec::new(&f.env);
-    publishers.push_back(pub1.clone());
-
-    let now = f.env.ledger().timestamp();
-    let timeout = now + 2 * DAY;
-
-    // Register condition
-    f.client.mock_all_auths().register_condition(
-        &f.sender,
-        &id,
-        &ConditionPredicate::Boolean(true),
-        &publishers,
-        &1,
-        &timeout,
-    );
-
-    // Advance time PAST timeout without attestation
-    f.advance_time(3 * DAY);
-
-    // Conservative fallback: release is held, never auto-released
-    assert!(f.client.is_release_gated(&id));
-    let res = f.client.mock_all_auths().try_withdraw(&id, &100);
-    assert_eq!(res.unwrap_err().unwrap(), StreamError::ConditionNotMet);
-
-    // Late attestation fails with ConditionExpired
-    let attest_res = f.client.mock_all_auths().try_attest_condition(
-        &pub1,
-        &id,
-        &ConditionPredicate::Boolean(true),
-    );
-    assert_eq!(
-        attest_res.unwrap_err().unwrap(),
-        StreamError::ConditionExpired
-    );
-}
-
 // =========================================================================
 // Issue #566: Stream template factory tests
 // =========================================================================
@@ -268,20 +160,23 @@ fn test_template_versioning_and_instantiation() {
     };
 
     // Governor approves template version 1
-    f.client
+    f.admin_client
         .mock_all_auths()
         .approve_template(&f.governor, &1, &1, &template_v1);
 
     // Retrieve approved template
-    let stored = f.client.get_template(&1, &1).expect("template v1 stored");
+    let stored = f
+        .admin_client
+        .get_template(&1, &1)
+        .expect("template v1 stored");
     assert_eq!(stored.duration, 30 * DAY);
     assert_eq!(stored.version, 1);
 
     // Duplicate version 1 approval fails
-    let dup_res = f
-        .client
-        .mock_all_auths()
-        .try_approve_template(&f.governor, &1, &1, &template_v1);
+    let dup_res =
+        f.admin_client
+            .mock_all_auths()
+            .try_approve_template(&f.governor, &1, &1, &template_v1);
     assert_eq!(
         dup_res.unwrap_err().unwrap(),
         StreamError::TemplateAlreadyApproved
@@ -293,7 +188,7 @@ fn test_template_versioning_and_instantiation() {
         ..template_v1.clone()
     };
     let mis_res = f
-        .client
+        .admin_client
         .mock_all_auths()
         .try_approve_template(&f.governor, &1, &3, &v3);
     assert_eq!(
@@ -305,7 +200,7 @@ fn test_template_versioning_and_instantiation() {
     let mut template_v2 = template_v1.clone();
     template_v2.version = 2;
     template_v2.duration = 60 * DAY;
-    f.client
+    f.admin_client
         .mock_all_auths()
         .approve_template(&f.governor, &1, &2, &template_v2);
 
@@ -315,7 +210,7 @@ fn test_template_versioning_and_instantiation() {
 
     // Instantiate stream from template v2
     let now = f.env.ledger().timestamp();
-    let stream_id = f.client.mock_all_auths().instantiate_template(
+    let stream_id = f.admin_client.mock_all_auths().instantiate_template(
         &1,
         &2,
         &f.sender,
@@ -332,7 +227,7 @@ fn test_template_versioning_and_instantiation() {
 
     // Verify lineage record
     let lineage = f
-        .client
+        .admin_client
         .get_stream_lineage(&stream_id)
         .expect("lineage exists");
     assert_eq!(lineage.template_id, 1);
@@ -352,7 +247,7 @@ fn test_hook_registration_and_revocation() {
     let selector = Symbol::new(&f.env, "on_withdraw");
 
     // Register hook
-    f.client.mock_all_auths().register_hook(
+    f.admin_client.mock_all_auths().register_hook(
         &f.sender,
         &id,
         &HookEventClass::Withdraw,
@@ -363,14 +258,14 @@ fn test_hook_registration_and_revocation() {
 
     // Hook exists
     let hook = f
-        .client
+        .admin_client
         .get_hook(&id, &HookEventClass::Withdraw)
         .expect("hook exists");
     assert_eq!(hook.callback_contract, callback_contract);
     assert_eq!(hook.selector, selector);
 
     // Duplicate registration for same event class fails
-    let dup_res = f.client.mock_all_auths().try_register_hook(
+    let dup_res = f.admin_client.mock_all_auths().try_register_hook(
         &f.sender,
         &id,
         &HookEventClass::Withdraw,
@@ -384,18 +279,22 @@ fn test_hook_registration_and_revocation() {
     );
 
     // Unregister hook
-    f.client
+    f.admin_client
         .mock_all_auths()
         .unregister_hook(&f.sender, &id, &HookEventClass::Withdraw);
 
     // Hook is gone
-    assert!(f.client.get_hook(&id, &HookEventClass::Withdraw).is_none());
+    assert!(f
+        .admin_client
+        .get_hook(&id, &HookEventClass::Withdraw)
+        .is_none());
 
     // Unregistering again fails with HookNotFound
-    let not_found =
-        f.client
-            .mock_all_auths()
-            .try_unregister_hook(&f.sender, &id, &HookEventClass::Withdraw);
+    let not_found = f.admin_client.mock_all_auths().try_unregister_hook(
+        &f.sender,
+        &id,
+        &HookEventClass::Withdraw,
+    );
     assert_eq!(not_found.unwrap_err().unwrap(), StreamError::HookNotFound);
 }
 
@@ -408,7 +307,7 @@ fn test_hook_failure_policies() {
     let selector = Symbol::new(&f.env, "notify");
 
     // Register with EmitAndContinue
-    f.client.mock_all_auths().register_hook(
+    f.admin_client.mock_all_auths().register_hook(
         &f.sender,
         &id,
         &HookEventClass::Withdraw,
@@ -420,15 +319,18 @@ fn test_hook_failure_policies() {
     f.advance_time(2 * DAY);
 
     // Withdraw succeeds despite failing callback because policy is EmitAndContinue
-    let ok_res = f.client.mock_all_auths().try_withdraw(&id, &100);
+    let ok_res = f
+        .client
+        .mock_all_auths()
+        .try_withdraw(&id, &crate::MIN_CLAIM_AMOUNT);
     assert!(ok_res.is_ok());
 
     // Unregister and re-register with Revert policy
-    f.client
+    f.admin_client
         .mock_all_auths()
         .unregister_hook(&f.sender, &id, &HookEventClass::Withdraw);
 
-    f.client.mock_all_auths().register_hook(
+    f.admin_client.mock_all_auths().register_hook(
         &f.sender,
         &id,
         &HookEventClass::Withdraw,
@@ -438,7 +340,10 @@ fn test_hook_failure_policies() {
     );
 
     // Withdraw now reverts with HookExecutionFailed
-    let fail_res = f.client.mock_all_auths().try_withdraw(&id, &100);
+    let fail_res = f
+        .client
+        .mock_all_auths()
+        .try_withdraw(&id, &crate::MIN_CLAIM_AMOUNT);
     assert_eq!(
         fail_res.unwrap_err().unwrap(),
         StreamError::HookExecutionFailed

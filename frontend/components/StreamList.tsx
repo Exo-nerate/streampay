@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useState } from "react";
 import { isNativeXlm, type StreamView } from "@/lib/stellar";
 import { MAX_WITHDRAW_BATCH } from "@/lib/withdrawal";
+import { useT } from "@/lib/i18n/provider";
 import {
   decodeSelection,
   updateUrlSelection,
@@ -17,6 +18,7 @@ export default function StreamList({
   onTopUp,
   onCancel,
   onRefresh,
+  onBulkStatusAction,
 }: {
   streams: StreamView[];
   onWithdraw: (id: string, amount: string) => Promise<void>;
@@ -30,7 +32,14 @@ export default function StreamList({
   onTopUp: (id: string, amount: string) => Promise<void>;
   onCancel: (id: string) => Promise<void>;
   onRefresh: (id: string) => void | Promise<void>;
+  /**
+   * Opens the bulk pause/resume preview for the selected streams (#853).
+   * Selection checkboxes are shown whenever this is provided, even without
+   * the batch-claim flag. Sender-only authority is enforced in the preview.
+   */
+  onBulkStatusAction?: (ids: string[]) => void;
 }) {
+  const t = useT();
   const [amounts, setAmounts] = useState<Record<string, string>>({});
   const [selected, setSelected] = useState<string[]>(() => {
     if (typeof window === "undefined") return [];
@@ -41,14 +50,14 @@ export default function StreamList({
   if (streams.length === 0) {
     return (
       <p className="muted">
-        No streams loaded yet. Create one above, fetch one by id, or use
-        &ldquo;Discover on-chain&rdquo; to scan the contract&apos;s address indexes.
+        {t("streamList.empty")}
       </p>
     );
   }
 
   const batching = Boolean(onClaimBatch);
-  const atCap = selected.length >= MAX_WITHDRAW_BATCH;
+  const selectable = batching || Boolean(onBulkStatusAction);
+  const atCap = batching && selected.length >= MAX_WITHDRAW_BATCH;
 
   function updateSelection(next: string[]) {
     setSelected(next);
@@ -64,6 +73,25 @@ export default function StreamList({
 
   return (
     <>
+      {onBulkStatusAction && (
+        <div className="row">
+          <button
+            type="button"
+            disabled={selected.length === 0}
+            onClick={() => {
+              if (onBulkStatusAction && selected.length > 0) {
+                onBulkStatusAction([...selected]);
+              }
+            }}
+            aria-label={`Open bulk pause or resume preview for the ${selected.length} selected stream(s)`}
+          >
+            {t("streamList.bulkPauseResume", { count: selected.length })}
+          </button>
+          <span className="muted">
+            {t("streamList.bulkPreviewNote")}
+          </span>
+        </div>
+      )}
       {batching && (
         <div className="row">
           <button
@@ -77,22 +105,22 @@ export default function StreamList({
             }}
             aria-label={`Claim the ${selected.length} selected stream(s) in one transaction`}
           >
-            Claim selected ({selected.length})
+            {t("streamList.claimSelected", { count: selected.length })}
           </button>
           <span className="muted">
-            Up to {MAX_WITHDRAW_BATCH} streams settle in one claim.
+            {t("streamList.claimCap", { count: MAX_WITHDRAW_BATCH })}
           </span>
         </div>
       )}
       <table>
         {/* Caption provides an accessible table summary (WCAG 1.3.1) */}
-        <caption className="sr-only">Your payment streams</caption>
+        <caption className="sr-only">{t("streamList.caption")}</caption>
         <thead>
           <tr>
-            {batching && (
+            {selectable && (
               <th scope="col">
                 <label className="sr-only" htmlFor="stream-select-all">
-                  Select all streams for a batch claim
+                  {t("streamList.selectAll")}
                 </label>
                 <input
                   id="stream-select-all"
@@ -102,7 +130,7 @@ export default function StreamList({
                     const next = e.target.checked
                       ? streams
                           .map((stream) => stream.id)
-                          .slice(0, MAX_WITHDRAW_BATCH)
+                          .slice(0, batching ? MAX_WITHDRAW_BATCH : streams.length)
                       : [];
                     updateSelection(next);
                   }}
@@ -110,12 +138,12 @@ export default function StreamList({
               </th>
             )}
             <th scope="col">#</th>
-            <th scope="col">Token</th>
-            <th scope="col">Recipient</th>
-            <th scope="col">Deposit</th>
-            <th scope="col">Withdrawn</th>
-            <th scope="col">Status</th>
-            <th scope="col">Actions</th>
+            <th scope="col">{t("streamList.token")}</th>
+            <th scope="col">{t("streamList.recipient")}</th>
+            <th scope="col">{t("streamList.deposit")}</th>
+            <th scope="col">{t("streamList.withdrawn")}</th>
+            <th scope="col">{t("streamList.status")}</th>
+            <th scope="col">{t("streamList.actions")}</th>
           </tr>
         </thead>
         <tbody>
@@ -125,10 +153,10 @@ export default function StreamList({
 
             return (
               <tr key={s.id} className={selected.includes(s.id) ? "selected-row" : undefined}>
-                {batching && (
+                {selectable && (
                   <td>
                     <label className="sr-only" htmlFor={`stream-select-${s.id}`}>
-                      Select stream #{s.id} for a batch claim
+                      {t("streamList.selectStream", { id: s.id })}
                     </label>
                     <input
                       id={`stream-select-${s.id}`}
@@ -172,13 +200,13 @@ export default function StreamList({
                     {/* Visible label is sr-only; the stream ID in aria-label
                         above gives context; placeholder text gives visual hint */}
                     <label htmlFor={amountInputId} className="sr-only">
-                      Amount for stream #{s.id} operations
+                      {t("streamList.amountFor", { id: s.id })}
                     </label>
                     <input
                       id={amountInputId}
                       type="number"
                       min="1"
-                      placeholder="amount"
+                      placeholder={t("streamList.amountPlaceholder")}
                       value={amounts[s.id] ?? ""}
                       onChange={(e) =>
                         setAmounts((prev) => ({
@@ -193,29 +221,29 @@ export default function StreamList({
                       onClick={() => onWithdraw(s.id, amounts[s.id] ?? "0")}
                       aria-label={`Withdraw from stream #${s.id}`}
                     >
-                      Withdraw
+                      {t("streamList.withdraw")}
                     </button>
                     <button
                       type="button"
                       onClick={() => onWithdrawMax(s.id)}
-                      title="Claim the entire accrued balance in one call"
+                      title={t("streamList.withdrawMaxTitle")}
                       aria-label={`Withdraw maximum from stream #${s.id}`}
                     >
-                      Max
+                      {t("streamList.max")}
                     </button>
                     <button
                       type="button"
                       onClick={() => onTopUp(s.id, amounts[s.id] ?? "0")}
                       aria-label={`Top up stream #${s.id}`}
                     >
-                      Top up
+                      {t("streamList.topUp")}
                     </button>
                     <button
                       type="button"
                       onClick={() => onCancel(s.id)}
                       aria-label={`Cancel stream #${s.id}`}
                     >
-                      Cancel
+                      {t("streamList.cancel")}
                     </button>
                     <button
                       type="button"

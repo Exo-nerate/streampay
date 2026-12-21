@@ -72,6 +72,13 @@ alphabet does not carry yet — see §2.1):
 14. `resume_stream`: the sender credits the paused interval back onto the
     window, so accrual continues at the original rate and the full deposit still
     streams.
+15. `split_stream` (#197): the recipient splits a stream into two children. The
+    campaign asserts that the children's summed `withdrawn`, `available` and
+    refundable remainder equal the parent's at the split, and that the
+    contract's token balance does not move.
+16. `merge_streams` (#197): two compatible streams merge into one, with the same
+    before/after value check. Split and merge children join the stream set, so
+    every later op (and Invariants 1–3) runs on them too.
 
 After every step the campaign checks the schedule invariant on top of balance
 conservation: for each Active stream with a non-empty `rate_segments`, the
@@ -160,3 +167,70 @@ When filing a bug or adding a permanent regression test:
 1. Decode the binary artifact into the human-readable `ConservationCampaign` action list.
 2. Add a deterministic test case to `contracts/streaming-payments/src/test.rs` under `property_value_conservation_multi_token_state_machine`.
 3. Verify via `cargo test property_value_conservation`.
+
+---
+
+## 5. Cross-Contract Conservation Fuzzing (Issue #834)
+
+### 5.1 Target: `cross_contract_conservation`
+
+Drives randomized sequences across both core (streaming-payments) and stream-admin
+contracts in one Soroban test env. Asserts after every step:
+
+1. Per-stream: `0 ≤ withdrawn ≤ streamed ≤ deposit`
+2. Global solvency: `core token balance ≥ Σ(deposit − withdrawn)` over live streams, per asset
+3. Admin-reported totals equal core-settled totals
+
+Sequences mix: create/top-up/withdraw/withdraw_max, admin withdraw_many (strict and
+non-strict, duplicate/foreign/terminal ids in batch), pause/resume, cancel, and
+governance propose/execute paths that reach admin_apply.
+
+### 5.2 Running the Cross-Contract Campaign
+
+#### Bounded PR-time run (CI):
+```bash
+cd fuzz
+cargo +nightly fuzz run cross_contract_conservation -- -max_total_time=60 -rss_limit_mb=4096
+```
+
+#### Longer local/nightly run:
+```bash
+cd fuzz
+cargo +nightly fuzz run cross_contract_conservation -- -max_total_time=1800 -rss_limit_mb=4096
+```
+
+#### Via campaign runner:
+```bash
+scripts/fuzz/campaign.sh --hours 8 --jobs 4 --targets cross_contract_conservation
+```
+
+### 5.3 Invariants Asserted
+
+After every operation (including failed/rejected operations where the spec requires
+state unchanged), the harness checks:
+
+- Per-stream conservation: `deposit == withdrawn + available + refundable`
+- Global solvency: `contract_balance >= sum(active_escrows) + fees_retained` per asset
+- Admin-reported totals: `admin_withdrawn_total == admin_settled_total`
+
+### 5.4 Edge Cases Covered
+
+- Batch containing the same id twice (duplicate ids)
+- IDs of another recipient (foreign ids)
+- Depleted/cancelled streams mid-sequence (terminal ids)
+- Frozen core with admin calls in flight (must fail, not settle)
+- Admin wiring absent/wrong (calls must fail, not settle)
+- Multi-asset sequences (per-asset solvency independently)
+
+### 5.5 Seeded Bug Demonstration
+
+To demonstrate the harness catches a conservation break, deliberately break a
+settlement amount in a scratch branch and run:
+
+```bash
+cd fuzz
+cargo +nightly fuzz run cross_contract_conservation -- -max_total_time=60 -rss_limit_mb=4096
+```
+
+The harness will panic with a conservation invariant violation, producing a crash
+artifact in `fuzz/artifacts/cross_contract_conservation/`.
